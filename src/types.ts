@@ -56,4 +56,23 @@ export type WSMessage =
       payload: { chatId: string; name?: string; members?: GroupMember[]; memberCount?: number };
     }
   | { type: "group_deleted"; payload: { chatId: string } }
-  | { type: "new_user"; payload: any };
+  | { type: "new_user"; payload: any }
+  | { type: "auth_error"; payload: { error: string } }
+  | { type: "new_group"; payload: any }
+  | { type: "new_status"; payload: any }
+  | { type: "status_deleted"; payload: { id: number } }
+  | {
+      type: "add_reaction";
+      payload: { messageId: number; chatId: string; emoji: string; userId: string };
+    }
+  | {
+      type: "remove_reaction";
+      payload: { messageId: number; chatId: string; emoji: string; userId: string };
+    }
+  | { type: "clear_chat"; payload: { chatId: string } }
+  | { type: "delete_chat"; payload: { chatId: string } }
+  | { type: "start_call"; payload: any }
+  | { type: "accept_call"; payload: any }
+  | { type: "ice_candidate"; payload: any }
+  | { type: "media_state"; payload: any }
+  | { type: "end_call"; payload: any };

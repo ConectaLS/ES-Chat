@@ -38,6 +38,12 @@ import {
   BellOff,
   Crown,
   UserPlus,
+  Shield,
+  ShieldOff,
+  ShieldCheck,
+  KeyRound,
+  BarChart3,
+  Ban,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Message, Chat, GroupMember } from "./types";
@@ -120,6 +126,7 @@ const ChatList = ({
   notificationsEnabled,
   onToggleNotifications,
   mutedChats,
+  onAdminClick,
 }: {
   chats: Chat[];
   activeChatId: string | null;
@@ -136,6 +143,7 @@ const ChatList = ({
   notificationsEnabled: boolean;
   onToggleNotifications: () => void;
   mutedChats: string[];
+  onAdminClick: () => void;
 }) => {
   const [searchQuery, setSearchQuery] = useState("");
   const statusFileInputRef = useRef<HTMLInputElement>(null);
@@ -173,9 +181,9 @@ const ChatList = ({
   );
 
   return (
-    <div className="flex flex-col h-full bg-white border-r border-gray-200">
+    <div className="flex flex-col h-full bg-white border-r border-gray-200 dark:bg-gray-900 dark:border-gray-700">
       {/* Sidebar Header */}
-      <div className="flex items-center justify-between p-4 bg-gray-50 border-b border-gray-200">
+      <div className="flex items-center justify-between p-4 bg-gray-50 border-b border-gray-200 dark:bg-gray-800 dark:border-gray-700">
         <div
           className="flex items-center gap-3 cursor-pointer hover:bg-gray-200 p-1.5 rounded-lg transition-colors"
           onClick={onProfileClick}
@@ -222,6 +230,15 @@ const ChatList = ({
           >
             <Users size={20} />
           </button>
+          {currentUser?.role === "admin" && (
+            <button
+              onClick={onAdminClick}
+              title="Painel Administrativo"
+              className="hover:text-emerald-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
+            >
+              <Shield size={20} />
+            </button>
+          )}
           <button
             onClick={onLogout}
             title="Sair"
@@ -233,7 +250,7 @@ const ChatList = ({
       </div>
 
       {/* Status Bar (WhatsApp Style) */}
-      <div className="p-3 flex gap-3 overflow-x-auto custom-scrollbar border-b border-gray-100 bg-white">
+      <div className="p-3 flex gap-3 overflow-x-auto custom-scrollbar border-b border-gray-100 bg-white dark:bg-gray-800 dark:border-gray-700">
         <input
           type="file"
           ref={statusFileInputRef}
@@ -402,8 +419,8 @@ const ChatList = ({
               key={chat.id}
               onClick={() => onChatSelect(chat.id)}
               className={cn(
-                "flex items-center p-3 cursor-pointer hover:bg-gray-50 transition-colors border-b border-gray-100",
-                activeChatId === chat.id && "bg-gray-100",
+                "flex items-center p-3 cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors border-b border-gray-100 dark:border-gray-700/60",
+                activeChatId === chat.id && "bg-gray-100 dark:bg-gray-800",
               )}
             >
               <div className="w-12 h-12 rounded-full bg-emerald-100 flex items-center justify-center mr-3 shrink-0 overflow-hidden relative">
@@ -426,11 +443,15 @@ const ChatList = ({
               </div>
               <div className="flex-1 min-w-0">
                 <div className="flex justify-between items-baseline">
-                  <h3 className="font-semibold text-sm truncate text-gray-800">{chat.name}</h3>
+                  <h3 className="font-semibold text-sm truncate text-gray-800 dark:text-gray-100">
+                    {chat.name}
+                  </h3>
                   <span
                     className={cn(
                       "text-[10px]",
-                      chat.unreadCount ? "text-emerald-500 font-bold" : "text-gray-500",
+                      chat.unreadCount
+                        ? "text-emerald-500 font-bold"
+                        : "text-gray-500 dark:text-gray-400",
                     )}
                   >
                     {new Date(chat.last_timestamp).getFullYear() > 1970
@@ -447,7 +468,9 @@ const ChatList = ({
                     <p
                       className={cn(
                         "text-xs truncate",
-                        chat.unreadCount ? "text-gray-800 font-medium" : "text-gray-500",
+                        chat.unreadCount
+                          ? "text-gray-800 font-medium dark:text-gray-100"
+                          : "text-gray-500 dark:text-gray-400",
                       )}
                     >
                       {chat.last_message}
@@ -479,6 +502,330 @@ const ChatList = ({
 };
 
 // Main Chat Window Component
+/* --------------------------- Painel administrativo ---------------------- */
+
+const formatBytes = (bytes: number) => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+// Painel exclusivo do usuário com role "admin" (botão na sidebar + endpoints
+// /api/admin/* no servidor). Abre em tela cheia e fecha com Esc.
+const AdminPanel = ({ onClose }: { onClose: () => void }) => {
+  const [tab, setTab] = useState<"overview" | "users" | "messages">("overview");
+  const [stats, setStats] = useState<any>(null);
+  const [users, setUsers] = useState<any[]>([]);
+  const [messages, setMessages] = useState<any[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const loadAll = () => {
+    apiFetch("/api/admin/stats")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => setStats(d))
+      .catch(() => {});
+    apiFetch("/api/admin/users")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((d) => setUsers(Array.isArray(d) ? d : []))
+      .catch(() => {});
+    apiFetch("/api/admin/messages")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((d) => setMessages(Array.isArray(d) ? d : []))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadAll();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const post = async (url: string, body: any) => {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await apiFetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || "Falha na operação");
+        return false;
+      }
+      loadAll();
+      return true;
+    } catch {
+      setError("Falha de conexão");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleRole = (u: any) => {
+    const makeAdmin = u.role !== "admin";
+    if (!window.confirm(`${makeAdmin ? "Promover" : "Rebaixar"} ${u.username}?`)) return;
+    void post(`/api/admin/users/${encodeURIComponent(u.username)}/role`, { admin: makeAdmin });
+  };
+
+  const toggleBan = (u: any) => {
+    const ban = !u.banned;
+    if (!window.confirm(`${ban ? "Banir" : "Reativar"} ${u.username}?`)) return;
+    void post(`/api/admin/users/${encodeURIComponent(u.username)}/ban`, { banned: ban });
+  };
+
+  const resetPassword = (u: any) => {
+    const next = window.prompt(`Nova senha para ${u.username} (mínimo 4 caracteres):`);
+    if (!next) return;
+    void post(`/api/admin/users/${encodeURIComponent(u.username)}/password`, { password: next });
+  };
+
+  const removeMessage = (m: any) => {
+    if (!window.confirm(`Apagar a mensagem #${m.id} de ${m.sender}?`)) return;
+    setBusy(true);
+    setError("");
+    apiFetch(`/api/admin/messages/${m.id}`, { method: "DELETE" })
+      .then((r) => (r.ok ? null : r.json().then((d) => Promise.reject(d))))
+      .then(() => loadAll())
+      .catch((d: any) => setError(d?.error || "Falha ao apagar"))
+      .finally(() => setBusy(false));
+  };
+
+  const cards = stats
+    ? [
+        { label: "Usuários", value: stats.users },
+        { label: "Online agora", value: stats.online },
+        { label: "Administradores", value: stats.admins },
+        { label: "Banidos", value: stats.banned },
+        { label: "Grupos", value: stats.groups },
+        { label: "Mensagens", value: stats.messages },
+        { label: "Apagadas", value: stats.deletedMessages },
+        { label: "Status ativos", value: stats.activeStatuses },
+        { label: "Arquivos", value: stats.uploadCount },
+        { label: "Armazenamento", value: formatBytes(stats.uploadBytes || 0) },
+      ]
+    : [];
+
+  const tabBtn = (id: typeof tab, label: string, icon: React.ReactNode) => (
+    <button
+      onClick={() => setTab(id)}
+      className={cn(
+        "flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors",
+        tab === id
+          ? "bg-emerald-600 text-white"
+          : "bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700",
+      )}
+    >
+      {icon}
+      {label}
+    </button>
+  );
+
+  return (
+    <div className="fixed inset-0 z-50 bg-gray-100 dark:bg-gray-900 overflow-y-auto">
+      <div className="max-w-5xl mx-auto p-4 sm:p-6">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-full bg-emerald-600 flex items-center justify-center text-white">
+              <ShieldCheck size={20} />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-gray-800 dark:text-gray-100">
+                Painel Administrativo
+              </h1>
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                Acesso restrito ao administrador do sistema
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            title="Fechar (Esc)"
+            className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
+          >
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="flex flex-wrap gap-2 mb-4">
+          {tabBtn("overview", "Visão geral", <BarChart3 size={16} />)}
+          {tabBtn("users", "Usuários", <Users size={16} />)}
+          {tabBtn("messages", "Mensagens", <MessageSquare size={16} />)}
+        </div>
+
+        {error && (
+          <div className="mb-4 px-4 py-2 rounded-lg bg-red-50 border border-red-200 text-red-600 text-sm dark:bg-red-950 dark:border-red-900 dark:text-red-400">
+            {error}
+          </div>
+        )}
+        {busy && <div className="mb-4 text-xs text-gray-500 dark:text-gray-400">Processando…</div>}
+
+        {tab === "overview" && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            {(cards.length ? cards : Array.from({ length: 10 }).map(() => null)).map((c, i) =>
+              c ? (
+                <div
+                  key={c.label}
+                  className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-4"
+                >
+                  <div className="text-xs text-gray-500 dark:text-gray-400 mb-1">{c.label}</div>
+                  <div className="text-xl font-bold text-gray-800 dark:text-gray-100">
+                    {c.value}
+                  </div>
+                </div>
+              ) : (
+                <div
+                  key={i}
+                  className="bg-white/60 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-xl p-4 h-[76px] animate-pulse"
+                />
+              ),
+            )}
+          </div>
+        )}
+
+        {tab === "users" && (
+          <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
+                  <th className="p-3">Usuário</th>
+                  <th className="p-3">Papel</th>
+                  <th className="p-3">Estado</th>
+                  <th className="p-3">Mensagens</th>
+                  <th className="p-3 text-right">Ações</th>
+                </tr>
+              </thead>
+              <tbody>
+                {users.map((u) => (
+                  <tr
+                    key={u.username}
+                    className="border-b border-gray-50 dark:border-gray-700/60 last:border-0"
+                  >
+                    <td className="p-3">
+                      <div className="flex items-center gap-2">
+                        <img
+                          src={u.avatar}
+                          alt=""
+                          className="w-7 h-7 rounded-full object-cover"
+                          referrerPolicy="no-referrer"
+                        />
+                        <span className="font-medium text-gray-800 dark:text-gray-100">
+                          {u.username}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="p-3">
+                      <span
+                        className={cn(
+                          "px-2 py-0.5 rounded-full text-xs font-medium",
+                          u.role === "admin"
+                            ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400"
+                            : "bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300",
+                        )}
+                      >
+                        {u.role === "admin" ? "Admin" : "Usuário"}
+                      </span>
+                    </td>
+                    <td className="p-3">
+                      {u.banned ? (
+                        <span className="text-red-500 text-xs font-medium">Banido</span>
+                      ) : u.isOnline ? (
+                        <span className="text-emerald-600 text-xs font-medium">● Online</span>
+                      ) : (
+                        <span className="text-gray-400 text-xs">Offline</span>
+                      )}
+                    </td>
+                    <td className="p-3 text-gray-600 dark:text-gray-300">{u.messageCount}</td>
+                    <td className="p-3">
+                      <div className="flex justify-end gap-1">
+                        <button
+                          onClick={() => toggleRole(u)}
+                          disabled={busy}
+                          title={u.role === "admin" ? "Rebaixar" : "Promover a admin"}
+                          className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-300 disabled:opacity-50"
+                        >
+                          {u.role === "admin" ? <ShieldOff size={16} /> : <Shield size={16} />}
+                        </button>
+                        <button
+                          onClick={() => toggleBan(u)}
+                          disabled={busy}
+                          title={u.banned ? "Reativar conta" : "Banir conta"}
+                          className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-300 disabled:opacity-50"
+                        >
+                          <Ban size={16} />
+                        </button>
+                        <button
+                          onClick={() => resetPassword(u)}
+                          disabled={busy}
+                          title="Redefinir senha"
+                          className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-300 disabled:opacity-50"
+                        >
+                          <KeyRound size={16} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {users.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="p-6 text-center text-gray-400 text-sm">
+                      Nenhum usuário carregado.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {tab === "messages" && (
+          <div className="space-y-2">
+            {messages.map((m) => (
+              <div
+                key={m.id}
+                className="flex items-start gap-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-3"
+              >
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400 mb-1 flex-wrap">
+                    <span className="font-medium text-gray-700 dark:text-gray-200">{m.sender}</span>
+                    <span>em {m.chatName}</span>
+                    <span>· #{m.id}</span>
+                    <span>· {formatSP(m.timestamp, "dd/MM HH:mm")}</span>
+                  </div>
+                  <div className="text-sm text-gray-800 dark:text-gray-100 truncate">
+                    {m.type !== "text" ? `[${m.type}] ` : ""}
+                    {m.content || m.mediaUrl || "—"}
+                  </div>
+                </div>
+                <button
+                  onClick={() => removeMessage(m)}
+                  disabled={busy}
+                  title="Apagar mensagem (moderação)"
+                  className="p-2 rounded-full hover:bg-red-50 dark:hover:bg-red-950 text-red-500 disabled:opacity-50"
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            ))}
+            {messages.length === 0 && (
+              <div className="text-center text-gray-400 text-sm py-8">
+                Nenhuma mensagem carregada.
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 const ChatWindow = ({
   chat,
   messages,
@@ -523,7 +870,22 @@ const ChatWindow = ({
   isMuted: boolean;
   onToggleMute: () => void;
 }) => {
-  const [isDarkMode, setIsDarkMode] = useState(false);
+  const [isDarkMode, setIsDarkMode] = useState(() => {
+    try {
+      return localStorage.getItem("chat_theme") === "dark";
+    } catch {
+      return false;
+    }
+  });
+
+  // Persiste a escolha e espalha a classe .dark para as superfícies que usam a
+  // variante `dark:` do Tailwind (sidebar, login, modais).
+  useEffect(() => {
+    try {
+      localStorage.setItem("chat_theme", isDarkMode ? "dark" : "light");
+    } catch {}
+    document.documentElement.classList.toggle("dark", isDarkMode);
+  }, [isDarkMode]);
   const [input, setInput] = useState("");
   const [showEmoji, setShowEmoji] = useState(false);
   const [showAttach, setShowAttach] = useState(false);
@@ -638,6 +1000,21 @@ const ChatWindow = ({
     setIsSelectionMode(false);
     setIsForwarding(false);
     setIsDropdownOpen(false);
+    // Estado que antes "vazava" para a próxima conversa: busca aberta, lightbox
+    // do chat anterior, seletor de emoji/anexo/GIF, reação pendente e botão de
+    // scroll.
+    setSearchQuery("");
+    setIsSearching(false);
+    setLightboxMedia(null);
+    setShowScrollBottom(false);
+    setShowEmoji(false);
+    setShowAttach(false);
+    setShowGifPicker(false);
+    setGifSearchQuery("");
+    setActiveReactionMessageId(null);
+    // Saindo da conversa a sessão Gemini Live não tem mais UI para ser
+    // parada — encerra aqui para o microfone não ficar aberto.
+    if (sessionRef.current) stopLiveChat();
   }, [chat?.id]);
 
   const [isLiveActive, setIsLiveActive] = useState(false);
@@ -1978,15 +2355,24 @@ const ChatWindow = ({
                       </div>
                     ) : msg.type === "location" ? (
                       <div className="mb-1">
-                        <a
-                          href={msg.content}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center gap-2 text-blue-500 hover:underline bg-blue-50 p-2 rounded-lg"
-                        >
-                          <MapPin size={20} />
-                          <span>Ver Localização</span>
-                        </a>
+                        {/* Só vira link se for http(s): a mensagem vem do
+                            servidor e um javascript: aqui seria XSS. */}
+                        {/^https?:\/\//i.test(msg.content || "") ? (
+                          <a
+                            href={msg.content}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex items-center gap-2 text-blue-500 hover:underline bg-blue-50 p-2 rounded-lg"
+                          >
+                            <MapPin size={20} />
+                            <span>Ver Localização</span>
+                          </a>
+                        ) : (
+                          <span className="flex items-center gap-2 bg-blue-50 p-2 rounded-lg">
+                            <MapPin size={20} />
+                            <span>{msg.content || "Localização"}</span>
+                          </span>
+                        )}
                       </div>
                     ) : (
                       <div className="markdown-body">
@@ -3682,6 +4068,17 @@ const ContactListModal = ({
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<any>(null);
+
+  // Tema salvo: aplica a classe .dark no carregamento (tela de login/sidebar),
+  // antes de qualquer chat abrir.
+  useEffect(() => {
+    try {
+      document.documentElement.classList.toggle(
+        "dark",
+        localStorage.getItem("chat_theme") === "dark",
+      );
+    } catch {}
+  }, []);
   const [isLogin, setIsLogin] = useState(true);
   const [authUsername, setAuthUsername] = useState("");
   const [authPassword, setAuthPassword] = useState("");
@@ -3695,12 +4092,15 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [typingStatus, setTypingStatus] = useState<Record<string, boolean>>({});
   const typingTimeoutRef = useRef<Record<string, NodeJS.Timeout>>({});
+  // Evita enviar user_typing a cada tecla: reenvia no máximo a cada 1,5s.
+  const lastTypingSentRef = useRef<Record<string, number>>({});
   const [activeStatuses, setActiveStatuses] = useState<any[] | null>(null);
   const [statuses, setStatuses] = useState<any[]>([]);
   const [isCreateGroupOpen, setIsCreateGroupOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [isContactListOpen, setIsContactListOpen] = useState(false);
   const [isGroupInfoOpen, setIsGroupInfoOpen] = useState(false);
+  const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
   const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => loadNotificationPrefs());
   const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
   const [isConnected, setIsConnected] = useState(true);
@@ -3752,6 +4152,27 @@ export default function App() {
       localStorage.removeItem("chat_token");
     }
   }, []);
+
+  // Sessões antigas não têm `role` salvo: busca o perfil fresco (papel no
+  // painel admin, bio/avatar/dob atualizados) uma vez por login. Depende só do
+  // username para não entrar em loop com o próprio setCurrentUser.
+  useEffect(() => {
+    if (!currentUser?.username) return;
+    apiFetch("/api/me")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((me) => {
+        if (!me) return;
+        setCurrentUser((prev: any) => {
+          if (!prev) return prev;
+          const merged = { ...prev, ...me };
+          try {
+            localStorage.setItem("chat_user", JSON.stringify(merged));
+          } catch {}
+          return merged;
+        });
+      })
+      .catch(() => {});
+  }, [currentUser?.username]);
 
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3969,7 +4390,7 @@ export default function App() {
     const refreshChats = () => {
       apiFetch(`/api/chats`)
         .then((res) => res.json())
-        .then((data) => setChats(data))
+        .then((data) => setChats(Array.isArray(data) ? data : []))
         .catch(() => {});
     };
 
@@ -4024,8 +4445,10 @@ export default function App() {
           if (payload.chatId === activeChatIdRef.current) {
             setMessages((prev) => [...prev, payload]);
 
-            // If message is from someone else, mark as read
-            if (payload.sender !== currentUser.username) {
+            // Marca como lido apenas com a aba visível; em segundo plano o
+            // badge permanece e o mark-as-read acontece ao voltar (ver
+            // visibilitychange abaixo).
+            if (payload.sender !== currentUser.username && !document.hidden) {
               ws.send(
                 JSON.stringify({
                   type: "messages_read",
@@ -4056,8 +4479,8 @@ export default function App() {
                                 : payload.content,
                       last_timestamp: payload.timestamp,
                       unreadCount:
-                        payload.chatId !== activeChatIdRef.current &&
-                        payload.sender !== currentUser.username
+                        payload.sender !== currentUser.username &&
+                        (payload.chatId !== activeChatIdRef.current || document.hidden)
                           ? (c.unreadCount || 0) + 1
                           : c.unreadCount,
                     }
@@ -4077,7 +4500,17 @@ export default function App() {
           notifyIncomingMessage(payload);
         } else if (message.type === "user_typing") {
           const { chatId, isTyping } = message.payload;
-          setTypingStatus((prev) => ({ ...prev, [chatId]: isTyping }));
+          setTypingStatus((prev) => ({ ...prev, [chatId]: !!isTyping }));
+          // Expira o indicador: se o "digitando: false" nunca chegar (aba
+          // fechada, rede caindo), o estado não fica travado para sempre.
+          const timers = typingTimeoutRef.current;
+          if (timers[chatId]) clearTimeout(timers[chatId]);
+          if (isTyping) {
+            timers[chatId] = setTimeout(() => {
+              setTypingStatus((prev) => ({ ...prev, [chatId]: false }));
+              delete timers[chatId];
+            }, 6000);
+          }
         } else if (message.type === "messages_delivered") {
           const { chatId, userId, messageId } = message.payload;
           if (chatId === activeChatIdRef.current && userId !== currentUser.username) {
@@ -4152,8 +4585,12 @@ export default function App() {
           }
         } else if (message.type === "user_status") {
           const { userId, isOnline, lastSeen } = message.payload;
+          // Só DMs: um grupo com o mesmo nome do usuário não pode herdar a
+          // presença dele.
           setChats((prev) =>
-            prev.map((c) => (c.name === userId ? { ...c, isOnline, lastSeen } : c)),
+            prev.map((c) =>
+              c.type === "dm" && c.name === userId ? { ...c, isOnline, lastSeen } : c,
+            ),
           );
         } else if (message.type === "new_user") {
           const newUser = message.payload;
@@ -4295,10 +4732,20 @@ export default function App() {
 
   useEffect(() => {
     if (activeChatId && currentUser) {
-      apiFetch(`/api/messages/${activeChatId}`)
+      // Cancela o fetch anterior ao trocar de conversa: sem isso a resposta
+      // antiga pode chegar depois e misturar mensagens de outro chat.
+      const controller = new AbortController();
+      setMessages([]);
+
+      apiFetch(`/api/messages/${activeChatId}`, { signal: controller.signal })
         .then((res) => res.json())
         .then((data) => {
-          setMessages(data);
+          if (controller.signal.aborted) return;
+          setMessages(Array.isArray(data) ? data : []);
+
+          // Com a aba em segundo plano o badge permanece; ao voltar o listener
+          // de visibilitychange faz o mark-as-read.
+          if (document.hidden) return;
 
           setChats((prev) =>
             prev.map((c) => (c.id === activeChatId ? { ...c, unreadCount: 0 } : c)),
@@ -4313,13 +4760,37 @@ export default function App() {
               }),
             );
           }
+        })
+        .catch(() => {
+          // Fetch cancelado (troca de conversa) ou falha de rede — ignorado.
         });
 
       if (window.innerWidth < 768) {
         setIsSidebarOpen(false);
       }
+
+      return () => controller.abort();
     }
   }, [activeChatId, socket, currentUser]);
+
+  // Ao voltar para a aba com uma conversa aberta, marca como lida o que chegou
+  // em segundo plano (badge volta a zero junto com o receipt).
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.hidden) return;
+      const chatId = activeChatIdRef.current;
+      if (!chatId || !currentUser || !socket || socket.readyState !== WebSocket.OPEN) return;
+      socket.send(
+        JSON.stringify({
+          type: "messages_read",
+          payload: { chatId, userId: currentUser.username },
+        }),
+      );
+      setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, unreadCount: 0 } : c)));
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [currentUser, socket]);
 
   const sendMessage = async (
     content: string,
@@ -4470,6 +4941,13 @@ export default function App() {
 
   const handleTyping = (isTyping: boolean) => {
     if (socket && activeChatId) {
+      // Throttle no "digitando": o ChatWindow já faz debounce do `false`, mas
+      // o `true` era disparado a cada tecla e inundava o WebSocket.
+      if (isTyping) {
+        const last = lastTypingSentRef.current[activeChatId] || 0;
+        if (Date.now() - last < 1500) return;
+        lastTypingSentRef.current[activeChatId] = Date.now();
+      }
       socket.send(
         JSON.stringify({
           type: "user_typing",
@@ -4741,6 +5219,13 @@ export default function App() {
       remoteStreamRef.current.getTracks().forEach((t) => t.stop());
       remoteStreamRef.current = null;
     }
+    // O polling de qualidade (getStats) era iniciado e nunca encerrado aqui:
+    // continuava rodando após o fim da chamada e após o logout.
+    if (statsTimerRef.current) {
+      clearInterval(statsTimerRef.current);
+      statsTimerRef.current = null;
+    }
+    lastBytesRef.current = { ts: 0, bytes: 0 };
     setCallInfo({ active: false, incoming: false });
     setCallStatus("Idle");
     setIsMicOn(true);
@@ -4749,40 +5234,48 @@ export default function App() {
 
   if (!currentUser) {
     return (
-      <div className="h-screen w-full flex items-center justify-center bg-gradient-to-br from-emerald-50 to-[#dcf8c6] p-4">
-        <div className="bg-white p-8 rounded-2xl shadow-2xl w-full max-w-md border border-emerald-100">
+      <div className="h-screen w-full flex items-center justify-center bg-gradient-to-br from-emerald-50 to-[#dcf8c6] dark:from-gray-900 dark:to-gray-800 p-4">
+        <div className="bg-white p-8 rounded-2xl shadow-2xl w-full max-w-md border border-emerald-100 dark:bg-gray-800 dark:border-gray-700">
           <div className="flex flex-col items-center mb-8">
             <div className="w-20 h-20 bg-emerald-500 rounded-full flex items-center justify-center mb-4 shadow-lg shadow-emerald-200">
               <MessageSquare size={40} className="text-white" />
             </div>
-            <h1 className="text-3xl font-bold text-gray-800 tracking-tight">GeminiChat</h1>
-            <p className="text-gray-500 text-sm mt-2 font-medium">Conecte-se com amigos e IA</p>
+            <h1 className="text-3xl font-bold text-gray-800 tracking-tight dark:text-gray-100">
+              GeminiChat
+            </h1>
+            <p className="text-gray-500 text-sm mt-2 font-medium dark:text-gray-400">
+              Conecte-se com amigos e IA
+            </p>
           </div>
 
           <form onSubmit={handleAuth} className="space-y-5">
             {authError && (
-              <div className="bg-red-50 text-red-500 p-3 rounded-xl text-sm text-center border border-red-100 font-medium">
+              <div className="bg-red-50 text-red-500 p-3 rounded-xl text-sm text-center border border-red-100 font-medium dark:bg-red-950 dark:border-red-900 dark:text-red-400">
                 {authError}
               </div>
             )}
             <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1.5">Usuário</label>
+              <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
+                Usuário
+              </label>
               <input
                 type="text"
                 value={authUsername}
                 onChange={(e) => setAuthUsername(e.target.value)}
-                className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white"
+                className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
                 placeholder="Digite seu usuário"
                 required
               />
             </div>
             <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1.5">Senha</label>
+              <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
+                Senha
+              </label>
               <input
                 type="password"
                 value={authPassword}
                 onChange={(e) => setAuthPassword(e.target.value)}
-                className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white"
+                className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
                 placeholder="Digite sua senha"
                 required
               />
@@ -4801,7 +5294,7 @@ export default function App() {
                 setIsLogin(!isLogin);
                 setAuthError("");
               }}
-              className="text-emerald-600 text-sm font-semibold hover:text-emerald-700 transition-colors"
+              className="text-emerald-600 text-sm font-semibold hover:text-emerald-700 transition-colors dark:text-emerald-400 dark:hover:text-emerald-300"
             >
               {isLogin ? "Não tem uma conta? Cadastre-se" : "Já tem uma conta? Entre"}
             </button>
@@ -4812,7 +5305,7 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-full flex overflow-hidden bg-[#dadbd3]">
+    <div className="h-screen w-full flex overflow-hidden bg-[#dadbd3] dark:bg-gray-950">
       <div className="hidden md:block absolute top-0 left-0 w-full h-32 bg-[#00a884] z-0"></div>
 
       <div className="relative z-10 w-full h-full md:p-4 flex">
@@ -4848,6 +5341,7 @@ export default function App() {
               notificationsEnabled={notifPrefs.enabled}
               onToggleNotifications={toggleNotifications}
               mutedChats={notifPrefs.mutedChats}
+              onAdminClick={() => setIsAdminPanelOpen(true)}
             />
           </div>
 
@@ -5202,6 +5696,11 @@ export default function App() {
           setIsSidebarOpen(false);
         }}
       />
+
+      {/* Admin Panel (only for role=admin) */}
+      {isAdminPanelOpen && currentUser?.role === "admin" && (
+        <AdminPanel onClose={() => setIsAdminPanelOpen(false)} />
+      )}
     </div>
   );
 }
