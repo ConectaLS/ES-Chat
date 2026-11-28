@@ -218,6 +218,69 @@ const main = async () => {
   const ghost = await req(`/api/groups/${groupId}/members`, { token: tokens[admin] });
   check("grupo inexistente nega acesso", ghost.status === 403, String(ghost.status));
 
+  // --- auth / sessão -------------------------------------------------------
+  const noAuth = await req("/api/chats");
+  check("sem token => 401", noAuth.status === 401, String(noAuth.status));
+
+  const badLogin = await req("/api/login", {
+    method: "POST",
+    body: { username: admin, password: "senha-errada" },
+  });
+  check("senha errada => 401", badLogin.status === 401, String(badLogin.status));
+
+  const badToken = await req("/api/chats", { token: "token-invalido" });
+  check("token inválido => 401", badToken.status === 401, String(badToken.status));
+
+  const me = await req("/api/me", { token: tokens[admin] });
+  check(
+    "/api/me devolve perfil com role",
+    me.status === 200 && me.data.role === "user" && me.data.username === admin,
+    JSON.stringify({ role: me.data?.role }),
+  );
+
+  const adminDenied = await req("/api/admin/stats", { token: tokens[admin] });
+  check("não-admin não acessa /api/admin", adminDenied.status === 403, String(adminDenied.status));
+
+  const shortRegister = await req("/api/register", {
+    method: "POST",
+    body: { username: "x", password: "123" },
+  });
+  check("registro inválido => 400", shortRegister.status === 400, String(shortRegister.status));
+
+  // --- mensagens (REST) ----------------------------------------------------
+  const msgGroup = await req("/api/groups", {
+    method: "POST",
+    token: tokens[admin],
+    body: { name: `Msg Grupo ${suffix}`, members: [member] },
+  });
+  const msgGroupId = msgGroup.data?.group?.id;
+  check("grupo dedicado a mensagens criado", !!msgGroupId, JSON.stringify(msgGroup.data));
+
+  const listMsgs = await req(`/api/messages/${msgGroupId}`, { token: tokens[admin] });
+  check(
+    "GET /api/messages => array",
+    listMsgs.status === 200 && Array.isArray(listMsgs.data),
+    String(listMsgs.status),
+  );
+
+  const outsiderMsgs = await req(`/api/messages/${msgGroupId}`, { token: tokens[guest] });
+  check(
+    "fora do grupo => 403 nas mensagens",
+    outsiderMsgs.status === 403,
+    String(outsiderMsgs.status),
+  );
+
+  await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
+  const leaveMsgGroup = await req(`/api/groups/${msgGroupId}/leave`, {
+    method: "POST",
+    token: tokens[admin],
+  });
+  check(
+    "grupo de mensagens apagado no fim",
+    leaveMsgGroup.status === 200 && leaveMsgGroup.data.deleted === true,
+    JSON.stringify(leaveMsgGroup.data),
+  );
+
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
   process.exit(failures === 0 ? 0 : 1);
 };

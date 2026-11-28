@@ -156,6 +156,76 @@ const main = async () => {
     JSON.stringify(ev && ev.payload),
   );
 
+  // 7. chat_message roundtrip entre membros
+  const msgGroup = await req("/api/groups", {
+    method: "POST",
+    token: tokens[admin],
+    body: { name: `WS Msg ${suffix}`, members: [member] },
+  });
+  const msgGroupId = msgGroup.data.group.id;
+
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, content: "olá ws", type: "text" },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  check(
+    "chat_message entregue ao membro",
+    !!ev && ev.payload.content === "olá ws" && ev.payload.sender === admin,
+    JSON.stringify(ev && ev.payload),
+  );
+
+  // 8. location com esquema perigoso é rejeitada no servidor
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, content: "javascript:alert(1)", type: "location" },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  check(
+    "location javascript: é rejeitada",
+    !memberWs.events.find((e) => e.type === "chat_message"),
+    JSON.stringify(memberWs.events.map((e) => e.type)),
+  );
+
+  // 9. location http(s) válida passa
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: {
+        chatId: msgGroupId,
+        content: "https://www.google.com/maps?q=1,2",
+        type: "location",
+      },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  check(
+    "location http(s) é aceita",
+    !!ev && ev.payload.type === "location",
+    JSON.stringify(ev && ev.payload),
+  );
+
+  // 10. read receipt volta para o autor
+  memberWs.events.length = 0;
+  adminWs.events.length = 0;
+  memberWs.ws.send(JSON.stringify({ type: "messages_read", payload: { chatId: msgGroupId } }));
+  ev = await waitFor(adminWs.events, "messages_read");
+  check(
+    "messages_read entregue ao autor",
+    !!ev && ev.payload.chatId === msgGroupId && ev.payload.userId === member,
+    JSON.stringify(ev && ev.payload),
+  );
+
+  // limpa o grupo de mensagens
+  await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
+  await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });
+
   adminWs.ws.close();
   memberWs.ws.close();
   guestWs.ws.close();
