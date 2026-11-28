@@ -50,6 +50,13 @@ import {
   showDesktopNotification,
   NotificationPrefs,
 } from "./notifications";
+import {
+  initNativeNotifications,
+  nativeNotifyMessage,
+  nativeNotifyCall,
+  nativeCancelAll,
+  isNative,
+} from "./nativeNotifications";
 import { cn } from "./lib/utils";
 import { format, isSameDay } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -3718,7 +3725,11 @@ export default function App() {
         localStorage.setItem("chat_token", data.token);
         setCurrentUser(data.user);
         // Ask for notification permission right after the login gesture.
-        if (notifPrefs.enabled) void requestNotificationPermission();
+        if (notifPrefs.enabled) {
+          void requestNotificationPermission();
+          // Android (InstantBR): cria canais e pede permissão de notificação.
+          if (isNative()) void initNativeNotifications();
+        }
       } else {
         setAuthError(data.error);
       }
@@ -3756,12 +3767,23 @@ export default function App() {
     document.title = totalUnread > 0 ? `(${totalUnread}) ES-Chat Messenger` : "ES-Chat Messenger";
   }, [totalUnread]);
 
+  // Native app: clear the notification tray as soon as the user comes back.
+  useEffect(() => {
+    if (!isNative()) return;
+    const onVisible = () => {
+      if (!document.hidden) void nativeCancelAll();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
+
   const toggleNotifications = async () => {
     if (!notifPrefs.enabled) {
       // Enabling asks for permission while we still have a user gesture.
       await requestNotificationPermission();
+      if (isNative()) await initNativeNotifications();
       setNotifPrefs((prev) => ({ ...prev, enabled: true }));
-      if (notificationPermissionState() === "denied") {
+      if (!isNative() && notificationPermissionState() === "denied") {
         alert(
           "As notificações do navegador estão bloqueadas. Libere-as no cadeado da barra de endereço para recebê-las.",
         );
@@ -3806,16 +3828,23 @@ export default function App() {
     playAlert("message");
 
     if (isInBackground) {
-      showDesktopNotification({
-        title: chatName,
-        body: chatName !== payload.sender ? `${payload.sender}: ${preview}` : preview,
-        tag: payload.chatId,
-        onClick: () => {
-          window.focus();
-          setActiveChatId(payload.chatId);
-          setIsSidebarOpen(false);
-        },
-      });
+      const title = chatName;
+      const body = chatName !== payload.sender ? `${payload.sender}: ${preview}` : preview;
+      if (isNative()) {
+        // WebView não tem Web Notifications: agenda uma notificação nativa.
+        void nativeNotifyMessage({ title, body, chatId: payload.chatId, username: payload.sender });
+      } else {
+        showDesktopNotification({
+          title,
+          body,
+          tag: payload.chatId,
+          onClick: () => {
+            window.focus();
+            setActiveChatId(payload.chatId);
+            setIsSidebarOpen(false);
+          },
+        });
+      }
     }
   };
 
@@ -4181,12 +4210,20 @@ export default function App() {
           const prefs = notifPrefsRef.current;
           if (prefs.enabled && !(chatId && prefs.mutedChats.includes(chatId))) {
             playAlert("call");
-            showDesktopNotification({
-              title: `Chamada de vídeo de ${from}`,
-              body: "Toque para atender",
-              tag: `call-${from}`,
-              onClick: () => window.focus(),
-            });
+            if (isNative()) {
+              void nativeNotifyCall({
+                title: `Chamada de vídeo de ${from}`,
+                body: "Toque para atender",
+                chatId,
+              });
+            } else {
+              showDesktopNotification({
+                title: `Chamada de vídeo de ${from}`,
+                body: "Toque para atender",
+                tag: `call-${from}`,
+                onClick: () => window.focus(),
+              });
+            }
           }
         }
       } else if (message.type === "accept_call") {

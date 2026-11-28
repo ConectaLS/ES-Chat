@@ -49,3 +49,6 @@ Thumbs.db
 Chat-main.zip (large file: 84MB)
 node_modules
 
+
+# APKs gerados
+dist-android/

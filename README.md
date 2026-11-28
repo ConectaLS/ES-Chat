@@ -39,6 +39,31 @@ sudo systemctl restart eschat               # reinicia (recompila o frontend)
 
 Os units ficam em `/etc/systemd/system/`.
 
+## App Android (InstantBR)
+
+O app nativo é um shell Capacitor (WebView) que carrega o site ao vivo em
+`https://eschat.projetols.site` — correções publicadas no site chegam aos
+clientes sem republicar o APK.
+
+```bash
+npm run build            # compila o frontend
+npx cap sync android     # sincroniza plugin/ativos
+cd android && JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
+  ANDROID_HOME=/opt/android-sdk ./gradlew assembleRelease
+# APK: android/app/build/outputs/apk/release/app-release.apk
+```
+
+- Pacote: `br.projetols.instantbr` · nome: **InstantBR** · minSdk 22 / target 34
+- Recursos: `scripts/make-brand-assets.py` gera `assets/icon.png` e
+  `assets/splash.png`; `npx capacitor-assets generate android` regenera os
+  mipmaps (requer Node ≥ 20.9 por causa do `sharp` — `/opt/node22/bin`)
+- Assinatura: `android/keystore.properties` + `android/keystore/` (não
+  versionados; sem eles o Gradle gera APK de debug)
+- Permissões no `AndroidManifest.xml`: internet, câmera, áudio, localização,
+  mídia e notificações (`POST_NOTIFICATIONS`)
+- Notificações: no app usa-se `@capacitor/local-notifications`
+  (`src/nativeNotifications.ts`); no navegador, `src/notifications.ts`
+
 ## Recursos
 - Mensagens com texto, foto, vídeo, áudio e localização
 - Status com imagem, vídeo e texto (expira em 24h)
