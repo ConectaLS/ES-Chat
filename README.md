@@ -46,11 +46,17 @@ O app nativo é um shell Capacitor (WebView) que carrega o site ao vivo em
 clientes sem republicar o APK.
 
 ```bash
-npm run build            # compila o frontend
-npx cap sync android     # sincroniza plugin/ativos
+npm run apk              # build + sync + gradle (release e debug)
+# APKs: dist-android/InstantBR-1.0.0.apk e InstantBR-1.0.0-debug.apk
+```
+
+Manualmente, o mesmo fluxo é:
+
+```bash
+npm run build && npx cap sync android
 cd android && JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
   ANDROID_HOME=/opt/android-sdk ./gradlew assembleRelease
-# APK: android/app/build/outputs/apk/release/app-release.apk
+# android/app/build/outputs/apk/release/app-release.apk
 ```
 
 - Pacote: `br.projetols.instantbr` · nome: **InstantBR** · minSdk 22 / target 34

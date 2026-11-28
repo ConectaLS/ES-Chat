@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
     "lint": "tsc --noEmit",
-    "test": "vitest --environment jsdom"
+    "test": "vitest --environment jsdom",
+    "apk": "bash scripts/build-apk.sh"
   },
   "dependencies": {
     "@capacitor/core": "^6.2.4",
