@@ -34,10 +34,22 @@ import {
   StopCircle,
   RefreshCw,
   Gift,
+  Bell,
   BellOff,
+  Crown,
+  UserPlus,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { Message, Chat } from "./types";
+import { Message, Chat, GroupMember } from "./types";
+import {
+  loadPrefs as loadNotificationPrefs,
+  savePrefs as saveNotificationPrefs,
+  requestPermission as requestNotificationPermission,
+  permissionState as notificationPermissionState,
+  playAlert,
+  showDesktopNotification,
+  NotificationPrefs,
+} from "./notifications";
 import { cn } from "./lib/utils";
 import { format, isSameDay } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -49,8 +61,43 @@ import EmojiPicker, { Theme } from "emoji-picker-react";
 // Helper to format date in SP timezone
 const formatSP = (date: Date | string | number, formatStr: string) => {
   const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return "";
   const spDate = toZonedTime(d, "America/Sao_Paulo");
   return format(spDate, formatStr, { locale: ptBR });
+};
+
+let authRedirecting = false;
+
+// Keep in sync with the server: "~" cannot appear in usernames, so two
+// different user pairs can never share the same direct-chat id.
+const dmChatId = (a: string, b: string) => `dm-${[a, b].sort().join("~")}`;
+
+// Fetch wrapper that authenticates API requests with the JWT saved on login.
+const apiFetch = (input: RequestInfo | URL, init?: RequestInit) => {
+  const url =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+
+  if (!url.startsWith("/api/")) {
+    return fetch(input, init);
+  }
+
+  const token = localStorage.getItem("chat_token");
+  const headers = new Headers(init?.headers);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+
+  return fetch(input, { ...init, headers }).then((response) => {
+    if (response.status === 401 && !authRedirecting) {
+      authRedirecting = true;
+      localStorage.removeItem("chat_user");
+      localStorage.removeItem("chat_token");
+      window.location.reload();
+    }
+    return response;
+  });
 };
 
 // Component for the Chat List Sidebar
@@ -67,6 +114,9 @@ const ChatList = ({
   onStatusUpload,
   onProfileClick,
   onNewChatClick,
+  notificationsEnabled,
+  onToggleNotifications,
+  mutedChats,
 }: {
   chats: Chat[];
   activeChatId: string | null;
@@ -80,11 +130,25 @@ const ChatList = ({
   onStatusUpload: (file: File, caption: string) => void;
   onProfileClick: () => void;
   onNewChatClick: () => void;
+  notificationsEnabled: boolean;
+  onToggleNotifications: () => void;
+  mutedChats: string[];
 }) => {
   const [searchQuery, setSearchQuery] = useState("");
   const statusFileInputRef = useRef<HTMLInputElement>(null);
   const [statusPreviewFile, setStatusPreviewFile] = useState<File | null>(null);
   const [statusCaption, setStatusCaption] = useState("");
+
+  const statusPreviewUrl = useMemo(
+    () => (statusPreviewFile ? URL.createObjectURL(statusPreviewFile) : null),
+    [statusPreviewFile],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (statusPreviewUrl) URL.revokeObjectURL(statusPreviewUrl);
+    };
+  }, [statusPreviewUrl]);
 
   const myStatuses = statuses.filter(
     (s) => s.username === currentUser?.username,
@@ -137,6 +201,20 @@ const ChatList = ({
             className="hover:text-emerald-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
           >
             <MessageSquarePlus size={20} />
+          </button>
+          <button
+            onClick={onToggleNotifications}
+            title={
+              notificationsEnabled
+                ? "Notificações ativadas (clique para desativar)"
+                : "Notificações desativadas (clique para ativar)"
+            }
+            className={cn(
+              "transition-colors p-1.5 rounded-full hover:bg-gray-200",
+              notificationsEnabled ? "hover:text-emerald-500" : "text-gray-400",
+            )}
+          >
+            {notificationsEnabled ? <Bell size={20} /> : <BellOff size={20} />}
           </button>
           <button
             onClick={onCreateGroup}
@@ -251,13 +329,13 @@ const ChatList = ({
               <div className="bg-gray-100 flex items-center justify-center p-4 relative" style={{ minHeight: "300px" }}>
                 {statusPreviewFile.type.startsWith("video/") ? (
                   <video
-                    src={URL.createObjectURL(statusPreviewFile)}
+                    src={statusPreviewUrl || undefined}
                     className="max-h-[50vh] max-w-full object-contain rounded-lg"
                     controls
                   />
                 ) : (
                   <img
-                    src={URL.createObjectURL(statusPreviewFile)}
+                    src={statusPreviewUrl || undefined}
                     className="max-h-[50vh] max-w-full object-contain rounded-lg shadow-md"
                   />
                 )}
@@ -337,6 +415,8 @@ const ChatList = ({
                   />
                 ) : chat.id === "gemini" ? (
                   <div className="text-emerald-600 font-bold">G</div>
+                ) : chat.type === "group" ? (
+                  <Users className="text-emerald-600" size={24} />
                 ) : (
                   <User className="text-emerald-600" size={24} />
                 )}
@@ -350,7 +430,9 @@ const ChatList = ({
                     {chat.name}
                   </h3>
                   <span className={cn("text-[10px]", chat.unreadCount ? "text-emerald-500 font-bold" : "text-gray-500")}>
-                    {formatSP(new Date(chat.last_timestamp), "HH:mm")}
+                    {new Date(chat.last_timestamp).getFullYear() > 1970
+                      ? formatSP(new Date(chat.last_timestamp), "HH:mm")
+                      : ""}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-1 mt-0.5">
@@ -362,6 +444,11 @@ const ChatList = ({
                     <p className={cn("text-xs truncate", chat.unreadCount ? "text-gray-800 font-medium" : "text-gray-500")}>
                       {chat.last_message}
                     </p>
+                  )}
+                  {mutedChats.includes(chat.id) && (
+                    <span title="Notificações silenciadas" className="shrink-0 flex items-center">
+                      <BellOff size={13} className="text-gray-400" />
+                    </span>
                   )}
                   {!!chat.unreadCount && chat.unreadCount > 0 && (
                     <div className="w-5 h-5 bg-emerald-500 rounded-full flex items-center justify-center shrink-0">
@@ -402,6 +489,9 @@ const ChatWindow = ({
   onClearChat,
   onDeleteChat,
   onStartVideoCall,
+  onOpenGroupInfo,
+  isMuted,
+  onToggleMute,
 }: {
   chat: Chat | null;
   messages: Message[];
@@ -423,6 +513,9 @@ const ChatWindow = ({
   onClearChat: () => void;
   onDeleteChat: () => void;
   onStartVideoCall?: () => void;
+  onOpenGroupInfo: () => void;
+  isMuted: boolean;
+  onToggleMute: () => void;
 }) => {
   const [isDarkMode, setIsDarkMode] = useState(false);
   const [input, setInput] = useState("");
@@ -451,8 +544,44 @@ const ChatWindow = ({
   const [isRecordingVideo, setIsRecordingVideo] = useState(false);
   const [videoStream, setVideoStream] = useState<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [videoChunks, setVideoChunks] = useState<Blob[]>([]);
+  const videoChunksRef = useRef<Blob[]>([]);
+  const videoBlobRef = useRef<Blob | null>(null);
+  const discardVideoRef = useRef(false);
   const [videoPreview, setVideoPreview] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (videoRef.current && videoStream) {
+      videoRef.current.srcObject = videoStream;
+    }
+  }, [videoStream, isRecordingVideo]);
+
+  useEffect(() => {
+    return () => {
+      videoStream?.getTracks().forEach((track) => track.stop());
+    };
+  }, [videoStream]);
+
+  useEffect(() => {
+    return () => {
+      if (videoPreview) URL.revokeObjectURL(videoPreview);
+    };
+  }, [videoPreview]);
+
+  // Stop any active recording/capture when the chat window is closed.
+  useEffect(() => {
+    return () => {
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        try {
+          if (recorder.state !== "inactive") recorder.stop();
+        } catch {}
+        recorder.stream?.getTracks().forEach((track) => track.stop());
+      }
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      if (audioContextRef.current) audioContextRef.current.close();
+      if (sessionRef.current) sessionRef.current.close();
+    };
+  }, []);
 
   const [showGifPicker, setShowGifPicker] = useState(false);
   const [gifSearchQuery, setGifSearchQuery] = useState("");
@@ -491,8 +620,14 @@ const ChatWindow = ({
 
   useEffect(() => {
     setInput("");
-    setAttachments([]);
-    setRecordedAudio(null);
+    setAttachments((prev) => {
+      prev.forEach((att) => URL.revokeObjectURL(att.preview));
+      return [];
+    });
+    setRecordedAudio((previous) => {
+      if (previous) URL.revokeObjectURL(previous.url);
+      return null;
+    });
     setIsPlayingAudio(false);
     setReplyingTo(null);
     setSelectedMessageIds([]);
@@ -515,6 +650,7 @@ const ChatWindow = ({
   const [recordedAudio, setRecordedAudio] = useState<{
     blob: Blob;
     url: string;
+    mimeType?: string;
   } | null>(null);
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
   const [lightboxMedia, setLightboxMedia] = useState<string | null>(null);
@@ -558,6 +694,11 @@ const ChatWindow = ({
   }, [messages, isTyping]);
 
   const handleSend = () => {
+    if (attachments.some((att) => att.progress < 100 && !att.error)) {
+      alert("Aguarde o upload dos anexos terminar.");
+      return;
+    }
+
     if (input.trim() || attachments.length > 0) {
       // Send text message if exists
       if (input.trim()) {
@@ -570,6 +711,7 @@ const ChatWindow = ({
           const type = att.file.type.startsWith("video/") ? "video" : "image";
           onSendMessage("", type, att.url, replyingTo?.id);
         }
+        URL.revokeObjectURL(att.preview);
       });
 
       setInput("");
@@ -607,6 +749,8 @@ const ChatWindow = ({
 
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/upload");
+    const token = localStorage.getItem("chat_token");
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) {
@@ -642,7 +786,11 @@ const ChatWindow = ({
   };
 
   const removeAttachment = (id: string) => {
-    setAttachments((prev) => prev.filter((a) => a.id !== id));
+    setAttachments((prev) => {
+      const target = prev.find((a) => a.id === id);
+      if (target) URL.revokeObjectURL(target.preview);
+      return prev.filter((a) => a.id !== id);
+    });
   };
 
   const handleSendLocation = () => {
@@ -661,7 +809,13 @@ const ChatWindow = ({
   const startRecording = async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
+      const preferredMimeTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+      const mimeType = preferredMimeTypes.find((type) =>
+        typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(type),
+      );
+      const mediaRecorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
       audioChunksRef.current = [];
 
@@ -669,20 +823,40 @@ const ChatWindow = ({
         if (e.data.size > 0) audioChunksRef.current.push(e.data);
       };
 
-      mediaRecorder.onstop = async () => {
+      mediaRecorder.onstop = () => {
         const audioBlob = new Blob(audioChunksRef.current, {
-          type: "audio/webm",
+          type: mediaRecorder.mimeType || "audio/webm",
         });
+        audioChunksRef.current = [];
+        stream.getTracks().forEach((track) => track.stop());
+
+        if (audioBlob.size === 0) {
+          setIsRecording(false);
+          return;
+        }
+
         const audioUrl = URL.createObjectURL(audioBlob);
-        setRecordedAudio({ blob: audioBlob, url: audioUrl });
+        setRecordedAudio((previous) => {
+          if (previous) URL.revokeObjectURL(previous.url);
+          return { blob: audioBlob, url: audioUrl, mimeType: audioBlob.type };
+        });
         setIsRecording(false);
       };
 
-      mediaRecorder.start();
+      mediaRecorder.start(250);
       setIsRecording(true);
     } catch (err) {
       console.error("Error accessing microphone:", err);
+      alert("Erro ao acessar o microfone. Verifique as permissões.");
     }
+  };
+
+  const clearRecordedAudio = () => {
+    setRecordedAudio((previous) => {
+      if (previous) URL.revokeObjectURL(previous.url);
+      return null;
+    });
+    setIsPlayingAudio(false);
   };
 
   const handleSendAudio = async () => {
@@ -690,19 +864,24 @@ const ChatWindow = ({
 
     setIsUploading(true);
     try {
+      const extension = recordedAudio.blob.type.includes("mp4") ? "mp4" : "webm";
       const formData = new FormData();
-      formData.append("file", recordedAudio.blob, "audio.webm");
+      formData.append("file", recordedAudio.blob, `audio-${Date.now()}.${extension}`);
 
-      const res = await fetch("/api/upload", {
+      const res = await apiFetch("/api/upload", {
         method: "POST",
         body: formData,
       });
+      if (!res.ok) throw new Error("Falha no upload do áudio");
       const data = await res.json();
+      if (!data.url) throw new Error("URL do áudio inválida");
+
       onSendMessage("", "audio", data.url, replyingTo?.id);
-      setRecordedAudio(null);
+      clearRecordedAudio();
       setReplyingTo(null);
     } catch (err) {
       console.error("Audio upload failed:", err);
+      alert("Não foi possível enviar o áudio. Tente novamente.");
     } finally {
       setIsUploading(false);
     }
@@ -896,34 +1075,68 @@ const ChatWindow = ({
   };
 
   const clearAttachments = () => {
-    setAttachments([]);
+    setAttachments((prev) => {
+      prev.forEach((att) => URL.revokeObjectURL(att.preview));
+      return [];
+    });
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
   const startVideoRecording = async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: true,
+        video: { facingMode: "user" },
         audio: true,
       });
       setVideoStream(stream);
       setIsRecordingVideo(true);
-      setVideoChunks([]);
+      videoChunksRef.current = [];
+      videoBlobRef.current = null;
+      discardVideoRef.current = false;
 
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-      }
-
-      const mediaRecorder = new MediaRecorder(stream);
+      const preferredMimeTypes = [
+        "video/webm;codecs=vp9,opus",
+        "video/webm;codecs=vp8,opus",
+        "video/webm",
+        "video/mp4",
+      ];
+      const mimeType = preferredMimeTypes.find((type) =>
+        typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(type),
+      );
+      const mediaRecorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
 
       mediaRecorder.ondataavailable = (event) => {
         if (event.data.size > 0) {
-          setVideoChunks((prev) => [...prev, event.data]);
+          videoChunksRef.current.push(event.data);
         }
       };
 
-      mediaRecorder.start();
+      mediaRecorder.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        setVideoStream(null);
+        setIsRecordingVideo(false);
+
+        if (discardVideoRef.current) {
+          discardVideoRef.current = false;
+          videoChunksRef.current = [];
+          return;
+        }
+
+        const blob = new Blob(videoChunksRef.current, {
+          type: mediaRecorder.mimeType || "video/webm",
+        });
+        videoChunksRef.current = [];
+        videoBlobRef.current = blob;
+        setVideoPreview((previous) => {
+          if (previous) URL.revokeObjectURL(previous);
+          return URL.createObjectURL(blob);
+        });
+      };
+
+      mediaRecorder.start(250);
     } catch (err) {
       console.error("Error accessing camera:", err);
       alert("Erro ao acessar a câmera. Verifique as permissões.");
@@ -933,39 +1146,57 @@ const ChatWindow = ({
   const stopVideoRecording = () => {
     if (mediaRecorderRef.current && isRecordingVideo) {
       mediaRecorderRef.current.stop();
-      setIsRecordingVideo(false);
-
-      if (videoStream) {
-        videoStream.getTracks().forEach((track) => track.stop());
-        setVideoStream(null);
-      }
-
-      mediaRecorderRef.current.onstop = () => {
-        const blob = new Blob(videoChunks, { type: "video/webm" });
-        const url = URL.createObjectURL(blob);
-        setVideoPreview(url);
-      };
     }
   };
 
   const cancelVideoRecording = () => {
     if (mediaRecorderRef.current && isRecordingVideo) {
+      discardVideoRef.current = true;
       mediaRecorderRef.current.stop();
-      setIsRecordingVideo(false);
-      if (videoStream) {
-        videoStream.getTracks().forEach((track) => track.stop());
-        setVideoStream(null);
-      }
-      setVideoChunks([]);
+    } else if (videoStream) {
+      videoStream.getTracks().forEach((track) => track.stop());
+      setVideoStream(null);
     }
-    setVideoPreview(null);
+
+    videoChunksRef.current = [];
+    videoBlobRef.current = null;
+    setIsRecordingVideo(false);
+    setVideoPreview((previous) => {
+      if (previous) URL.revokeObjectURL(previous);
+      return null;
+    });
   };
 
-  const sendVideoMessage = () => {
-    if (videoPreview) {
-      onSendMessage("", "video", videoPreview);
-      setVideoPreview(null);
-      setVideoChunks([]);
+  const sendVideoMessage = async () => {
+    if (!videoBlobRef.current) return;
+
+    setIsUploading(true);
+    try {
+      const blob = videoBlobRef.current;
+      const extension = blob.type.includes("mp4") ? "mp4" : "webm";
+      const formData = new FormData();
+      formData.append("file", blob, `video-${Date.now()}.${extension}`);
+
+      const res = await apiFetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+      if (!res.ok) throw new Error("Falha no upload do vídeo");
+      const data = await res.json();
+      if (!data.url) throw new Error("URL do vídeo inválida");
+
+      onSendMessage("", "video", data.url, replyingTo?.id);
+      setReplyingTo(null);
+      videoBlobRef.current = null;
+      setVideoPreview((previous) => {
+        if (previous) URL.revokeObjectURL(previous);
+        return null;
+      });
+    } catch (err) {
+      console.error("Video upload failed:", err);
+      alert("Não foi possível enviar o vídeo. Tente novamente.");
+    } finally {
+      setIsUploading(false);
     }
   };
 
@@ -1004,7 +1235,76 @@ const ChatWindow = ({
         )}
       </AnimatePresence>
 
-      {/* Calling UI */}
+      {/* Video recording / preview */}
+      <AnimatePresence>
+        {(isRecordingVideo || videoPreview) && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[110] bg-black/95 flex items-center justify-center p-4 backdrop-blur-sm"
+          >
+            <div className="w-full max-w-lg bg-gray-900 rounded-2xl overflow-hidden shadow-2xl border border-white/10">
+              {isRecordingVideo ? (
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                  className="w-full max-h-[60vh] bg-black object-contain"
+                />
+              ) : (
+                <video
+                  src={videoPreview || undefined}
+                  controls
+                  autoPlay
+                  loop
+                  playsInline
+                  className="w-full max-h-[60vh] bg-black object-contain"
+                />
+              )}
+              <div className="p-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-white/80 text-sm">
+                  {isRecordingVideo && (
+                    <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse" />
+                  )}
+                  {isRecordingVideo ? "Gravando vídeo..." : "Prévia do vídeo"}
+                </div>
+                <div className="flex items-center gap-2">
+                  {isRecordingVideo ? (
+                    <button
+                      onClick={stopVideoRecording}
+                      className="bg-red-500 hover:bg-red-600 text-white px-4 py-2 rounded-full flex items-center gap-2 text-sm font-semibold"
+                    >
+                      <Square size={16} /> Parar
+                    </button>
+                  ) : (
+                    <button
+                      onClick={sendVideoMessage}
+                      disabled={isUploading}
+                      className="bg-emerald-500 hover:bg-emerald-600 text-white px-4 py-2 rounded-full flex items-center gap-2 text-sm font-semibold disabled:opacity-50"
+                    >
+                      {isUploading ? (
+                        <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                      ) : (
+                        <Send size={16} />
+                      )}
+                      Enviar
+                    </button>
+                  )}
+                  <button
+                    onClick={cancelVideoRecording}
+                    className="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded-full text-sm"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <AnimatePresence>
         {isCalling && (
           <motion.div
@@ -1187,7 +1487,18 @@ const ChatWindow = ({
                 {chat.name}
               </h3>
               <AnimatePresence mode="wait">
-                {isTyping ? (
+                {chat.type === "group" ? (
+                  <motion.p
+                    key="group"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    className="text-xs text-gray-500 font-medium"
+                  >
+                    {typeof chat.memberCount === "number"
+                      ? `${chat.memberCount} participante${chat.memberCount === 1 ? "" : "s"}`
+                      : "Grupo"}
+                  </motion.p>
+                ) : isTyping ? (
                   <motion.p
                     key="typing"
                     initial={{ opacity: 0, y: 5 }}
@@ -1229,20 +1540,33 @@ const ChatWindow = ({
             >
               {isDarkMode ? <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/></svg> : <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>}
             </button>
-            <button
-              onClick={() => onStartVideoCall && onStartVideoCall()}
-              className={cn("p-2 rounded-full transition-colors", isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200")}
-              title="Chamada de Vídeo"
-            >
-              <Video size={20} />
-            </button>
-            <button
-              onClick={() => setIsCalling(true)}
-              className={cn("p-2 rounded-full transition-colors", isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200")}
-              title="Chamada de Voz"
-            >
-              <Phone size={20} />
-            </button>
+            {chat.type !== "group" && (
+              <button
+                onClick={() => onStartVideoCall && onStartVideoCall()}
+                className={cn("p-2 rounded-full transition-colors", isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200")}
+                title="Chamada de Vídeo"
+              >
+                <Video size={20} />
+              </button>
+            )}
+            {chat.type === "group" && (
+              <button
+                onClick={onOpenGroupInfo}
+                className={cn("p-2 rounded-full transition-colors", isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200")}
+                title="Dados do grupo"
+              >
+                <Users size={20} />
+              </button>
+            )}
+            {chat.type !== "group" && (
+              <button
+                onClick={() => setIsCalling(true)}
+                className={cn("p-2 rounded-full transition-colors", isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200")}
+                title="Chamada de Voz"
+              >
+                <Phone size={20} />
+              </button>
+            )}
             <div className={cn("w-[1px] h-6 mx-1 self-center", isDarkMode ? "bg-gray-600" : "bg-gray-300")}></div>
             <div className="relative">
               <button
@@ -1303,21 +1627,33 @@ const ChatWindow = ({
                     exit={{ opacity: 0, scale: 0.95, y: -10 }}
                     className="absolute right-0 top-full mt-2 w-48 bg-white rounded-lg shadow-xl border border-gray-100 py-1 z-50"
                   >
-                    <button
-                      onClick={() => {
-                  setIsDropdownOpen(false);
-                        setIsContactInfoOpen(true);
-                        if (chat?.name) {
-                          fetch(`/api/user/${chat.name}`)
-                            .then((res) => res.json())
-                            .then((data) => setContactInfo(data))
-                            .catch(() => setContactInfo(null));
-                        }
-                      }}
-                      className="w-full text-left px-4 py-2 hover:bg-gray-50 text-sm text-gray-700"
-                    >
-                      Dados do contato
-                    </button>
+                    {chat?.type === "group" ? (
+                      <button
+                        onClick={() => {
+                          setIsDropdownOpen(false);
+                          onOpenGroupInfo();
+                        }}
+                        className="w-full text-left px-4 py-2 hover:bg-gray-50 text-sm text-gray-700"
+                      >
+                        Dados do grupo
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => {
+                          setIsDropdownOpen(false);
+                          setIsContactInfoOpen(true);
+                          if (chat?.name) {
+                            apiFetch(`/api/user/${chat.name}`)
+                              .then((res) => res.json())
+                              .then((data) => setContactInfo(data))
+                              .catch(() => setContactInfo(null));
+                          }
+                        }}
+                        className="w-full text-left px-4 py-2 hover:bg-gray-50 text-sm text-gray-700"
+                      >
+                        Dados do contato
+                      </button>
+                    )}
                     <button
                       onClick={() => {
                         setIsSelectionMode(true);
@@ -1330,12 +1666,11 @@ const ChatWindow = ({
                     <button
                       onClick={() => {
                         setIsDropdownOpen(false);
-                        // Implement mute functionality later
-                        alert("Funcionalidade em desenvolvimento");
+                        onToggleMute();
                       }}
                       className="w-full text-left px-4 py-2 hover:bg-gray-50 text-sm text-gray-700"
                     >
-                      Silenciar notificações
+                      {isMuted ? "Ativar notificações" : "Silenciar notificações"}
                     </button>
                     <button
                       onClick={() => {
@@ -1763,10 +2098,7 @@ const ChatWindow = ({
         {recordedAudio ? (
           <div className="flex-1 flex items-center gap-3 bg-white p-2 rounded-xl shadow-sm border border-gray-200">
             <button
-              onClick={() => {
-                setRecordedAudio(null);
-                setIsPlayingAudio(false);
-              }}
+              onClick={clearRecordedAudio}
               className="p-2 text-red-500 hover:bg-red-50 rounded-full transition-colors"
             >
               <Trash2 size={20} />
@@ -2234,64 +2566,125 @@ const StatusViewer = ({
   const [viewers, setViewers] = useState<any[]>([]);
   const timerRef = useRef<any>(null);
   const progressRef = useRef<any>(null);
+  const onCloseRef = useRef(onClose);
+  const localStatusesRef = useRef(localStatuses);
+  const wasEmptyRef = useRef(true);
 
   useEffect(() => {
-    if (!statuses || statuses.length === 0) return;
-    setLocalStatuses(statuses);
-    setCurrentIndex(0);
-    setProgress(0);
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    localStatusesRef.current = localStatuses;
+  }, [localStatuses]);
+
+  // Sync with the parent list without resetting the current status when only
+  // view counts or deletions change (deletions must not restart the story).
+  useEffect(() => {
+    if (!statuses || statuses.length === 0) {
+      setLocalStatuses(statuses);
+      return;
+    }
+
+    setLocalStatuses((prev) => {
+      if (!prev || prev.length === 0) return statuses;
+
+      const incoming = new Map(statuses.map((s: any) => [s.id, s]));
+      const merged = prev
+        .filter((s: any) => incoming.has(s.id))
+        .map((s: any) => ({ ...s, ...incoming.get(s.id) }));
+      statuses.forEach((s: any) => {
+        if (!merged.some((m: any) => m.id === s.id)) merged.push(s);
+      });
+      return merged;
+    });
   }, [statuses]);
 
+  // Reset to the first status only when a new viewing session starts.
   useEffect(() => {
-    if (!localStatuses || localStatuses.length === 0) return;
+    if (localStatuses && localStatuses.length > 0) {
+      if (wasEmptyRef.current) {
+        setCurrentIndex(0);
+        setProgress(0);
+        wasEmptyRef.current = false;
+      }
+    } else {
+      wasEmptyRef.current = true;
+    }
+  }, [localStatuses]);
+
+  // Keep the index valid and close the viewer when everything was deleted.
+  useEffect(() => {
+    if (!localStatuses) return;
+    if (localStatuses.length === 0) {
+      onCloseRef.current();
+      return;
+    }
+    if (currentIndex > localStatuses.length - 1) {
+      setCurrentIndex(localStatuses.length - 1);
+    }
+  }, [localStatuses, currentIndex]);
+
+  // Register the view once per status.
+  useEffect(() => {
+    const status = localStatuses?.[currentIndex];
+    if (!status || !currentUser) return;
+    if (status.username === currentUser.username) return;
+    if (status.viewedByViewer) return;
+
+    let cancelled = false;
+    apiFetch("/api/status/view", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ statusId: status.id }),
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        if (cancelled) return;
+        setLocalStatuses((prev) =>
+          prev
+            ? prev.map((s) =>
+                s.id === status.id
+                  ? {
+                      ...s,
+                      viewCount: data.viewCount ?? (s.viewCount || 0) + 1,
+                      viewedByViewer: true,
+                    }
+                  : s,
+              )
+            : prev,
+        );
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localStatuses?.[currentIndex]?.id, currentIndex, currentUser?.username]);
+
+  // Story timer. Depends only on the current status id so updating view counts
+  // or appending statuses does not restart the progress bar.
+  useEffect(() => {
+    const status = localStatuses?.[currentIndex];
+    if (!status) return;
 
     setProgress(0);
 
-    const currentStatus = localStatuses[currentIndex];
-    const duration = currentStatus.type === "video" ? 15000 : 5000;
+    const duration = status.type === "video" ? 15000 : 5000;
     const intervalTime = 50;
     const step = (intervalTime / duration) * 100;
 
-    if (
-      currentUser &&
-      currentStatus &&
-      currentStatus.username !== currentUser.username &&
-      !currentStatus.viewedByViewer
-    ) {
-      fetch("/api/status/view", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          statusId: currentStatus.id,
-          viewer: currentUser.username,
-        }),
-      })
-        .then((res) => res.json())
-        .then((data) => {
-          setLocalStatuses((prev) => {
-            if (!prev) return prev;
-            const updated = [...prev];
-            updated[currentIndex] = {
-              ...updated[currentIndex],
-              viewCount: data.viewCount ?? (updated[currentIndex].viewCount || 0) + 1,
-              viewedByViewer: true,
-            };
-            return updated;
-          });
-        })
-        .catch(() => {});
-    }
-
-    // progress animation
     progressRef.current = setInterval(() => {
       setProgress((p) => Math.min(100, p + step));
     }, intervalTime);
-    // hard timeout to advance or close
+
     timerRef.current = setTimeout(() => {
-      if (currentIndex < (localStatuses?.length || 0) - 1) {
-        setCurrentIndex((prev) => prev + 1);
+      const total = localStatusesRef.current?.length || 0;
+      if (currentIndex < total - 1) {
+        setCurrentIndex(currentIndex + 1);
       } else {
-        onClose();
+        onCloseRef.current();
       }
     }, duration + 60);
 
@@ -2299,11 +2692,37 @@ const StatusViewer = ({
       if (progressRef.current) clearInterval(progressRef.current);
       if (timerRef.current) clearTimeout(timerRef.current);
     };
-  }, [localStatuses, currentIndex, onClose, currentUser]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentIndex, localStatuses?.[currentIndex]?.id]);
 
   if (!localStatuses || localStatuses.length === 0) return null;
 
-  const currentStatus = localStatuses[currentIndex];
+  // A status can be removed by another tab while it is being viewed; fall back
+  // to the last available status instead of crashing before the clamp effect.
+  const currentStatus =
+    localStatuses[currentIndex] || localStatuses[localStatuses.length - 1];
+  if (!currentStatus) return null;
+
+  const handleDeleteStatus = async () => {
+    if (!currentStatus) return;
+    if (!window.confirm("Apagar este status?")) return;
+
+    try {
+      const res = await apiFetch(`/api/status/${currentStatus.id}`, { method: "DELETE" });
+      if (!res.ok) return;
+
+      const next = (localStatuses || []).filter((s) => s.id !== currentStatus.id);
+      setLocalStatuses(next);
+      if (next.length === 0) {
+        onCloseRef.current();
+        return;
+      }
+      setCurrentIndex((idx) => Math.min(idx, next.length - 1));
+      setProgress(0);
+    } catch (err) {
+      console.error("Failed to delete status", err);
+    }
+  };
 
   return (
     <div className="fixed inset-0 bg-black z-50 flex flex-col">
@@ -2358,19 +2777,27 @@ const StatusViewer = ({
           </div>
           <div className="flex items-center gap-3">
             {currentStatus.username === currentUser?.username && (
-              <button
-                onClick={() => {
-                  setShowViewers(true);
-                  fetch(`/api/status/viewers/${currentStatus.id}`)
-                    .then((res) => res.json())
-                    .then((data) => setViewers(data));
-                }}
-                className="text-xs bg-white/10 rounded-full px-3 py-1 border border-white/20 hover:bg-white/20"
-              >
-                {currentStatus.viewCount || 0} visualizações
-              </button>
+              <>
+                <button
+                  onClick={() => {
+                    setShowViewers(true);
+                    apiFetch(`/api/status/viewers/${currentStatus.id}`)
+                      .then((res) => res.json())
+                      .then((data) => setViewers(data));
+                  }}
+                  className="text-xs bg-white/10 rounded-full px-3 py-1 border border-white/20 hover:bg-white/20"
+                >
+                  {currentStatus.viewCount || 0} visualizações
+                </button>
+                <button
+                  onClick={handleDeleteStatus}
+                  className="p-2 rounded-full bg-white/10 border border-white/20 hover:bg-red-500/80 transition-colors"
+                  title="Apagar status"
+                >
+                  <Trash2 size={16} />
+                </button>
+              </>
             )}
-            <MoreVertical size={24} />
           </div>
         </div>
       </div>
@@ -2393,6 +2820,12 @@ const StatusViewer = ({
                 playsInline
                 muted={false}
               />
+            ) : currentStatus.type === "text" ? (
+              <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-emerald-600 via-teal-700 to-cyan-800 p-8">
+                <p className="text-white text-2xl md:text-3xl text-center break-words whitespace-pre-wrap max-w-2xl">
+                  {currentStatus.caption}
+                </p>
+              </div>
             ) : (
               <img
                 src={currentStatus.mediaUrl}
@@ -2400,7 +2833,7 @@ const StatusViewer = ({
                 referrerPolicy="no-referrer"
               />
             )}
-            {currentStatus.caption && (
+            {currentStatus.caption && currentStatus.type !== "text" && (
               <div className="absolute bottom-12 left-0 w-full text-center px-4 z-20">
                 <span className="bg-black/60 text-white px-5 py-2.5 rounded-xl text-sm inline-block backdrop-blur-md shadow-lg border border-white/10">
                   {currentStatus.caption}
@@ -2483,7 +2916,7 @@ const CreateGroupModal = ({
 
   useEffect(() => {
     if (isOpen) {
-      fetch("/api/users")
+      apiFetch("/api/users")
         .then((res) => res.json())
         .then((data) => {
           setUsers(
@@ -2500,7 +2933,7 @@ const CreateGroupModal = ({
     setIsLoading(true);
     const members = [...selectedUsers, currentUser.username];
     try {
-      const res = await fetch("/api/groups", {
+      const res = await apiFetch("/api/groups", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, members }),
@@ -2610,6 +3043,365 @@ const CreateGroupModal = ({
   );
 };
 
+// Group management modal: member list, adding/removing people, renaming,
+// transferring the admin role and leaving the group.
+const GroupInfoModal = ({
+  isOpen,
+  onClose,
+  chat,
+  currentUser,
+  onGroupUpdated,
+  onGroupRemoved,
+}: {
+  isOpen: boolean;
+  onClose: () => void;
+  chat: Chat | null;
+  currentUser: any;
+  onGroupUpdated: (chatId: string, patch: Partial<Chat>) => void;
+  onGroupRemoved: (chatId: string) => void;
+}) => {
+  const chatId = chat?.type === "group" ? chat.id : null;
+  const [members, setMembers] = useState<GroupMember[]>([]);
+  const [name, setName] = useState("");
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [error, setError] = useState("");
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [showAddMembers, setShowAddMembers] = useState(false);
+  const [allUsers, setAllUsers] = useState<any[]>([]);
+  const [userQuery, setUserQuery] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const applyMembers = (next: GroupMember[], chatId: string) => {
+    setMembers(next);
+    onGroupUpdated(chatId, {
+      memberCount: next.length,
+      isAdmin: next.find((m) => m.username === currentUser?.username)?.isAdmin ?? false,
+    });
+  };
+
+  useEffect(() => {
+    if (!isOpen || !chatId) return;
+    setError("");
+    setIsRenaming(false);
+    setShowAddMembers(false);
+    setUserQuery("");
+    setName(chat?.name || "");
+    apiFetch(`/api/groups/${encodeURIComponent(chatId)}/members`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.error) {
+          setError(data.error);
+          return;
+        }
+        setMembers(data.members || []);
+        setName(data.name || chat?.name || "");
+        setIsAdmin(!!data.isAdmin);
+      })
+      .catch(() => setError("Não foi possível carregar os dados do grupo"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, chatId]);
+
+  useEffect(() => {
+    if (!isOpen || !showAddMembers) return;
+    apiFetch("/api/users")
+      .then((res) => res.json())
+      .then((data) => setAllUsers(Array.isArray(data) ? data : []))
+      .catch(() => setAllUsers([]));
+  }, [isOpen, showAddMembers]);
+
+  const call = async (url: string, method: string, body?: any) => {
+    const res = await apiFetch(url, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({} as any));
+    if (!res.ok) throw new Error(data.error || "Falha na operação");
+    return data;
+  };
+
+  const run = async (action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+    } catch (err: any) {
+      setError(err?.message || "Falha na operação");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAdd = (username: string) =>
+    run(async () => {
+      if (!chatId) return;
+      const data = await call(`/api/groups/${encodeURIComponent(chatId)}/members`, "POST", { username });
+      applyMembers(data.members, chatId);
+      setUserQuery("");
+    });
+
+  const handleRemove = (username: string) =>
+    run(async () => {
+      if (!chatId) return;
+      const data = await call(
+        `/api/groups/${encodeURIComponent(chatId)}/members/${encodeURIComponent(username)}`,
+        "DELETE",
+      );
+      if (data.deleted) {
+        onGroupRemoved(chatId);
+        onClose();
+        return;
+      }
+      applyMembers(data.members, chatId);
+    });
+
+  const handleTransfer = (username: string) =>
+    run(async () => {
+      if (!chatId) return;
+      const data = await call(`/api/groups/${encodeURIComponent(chatId)}/admin`, "POST", { username });
+      const updated = await call(`/api/groups/${encodeURIComponent(chatId)}/members`, "GET");
+      applyMembers(updated.members, chatId);
+      setIsAdmin(data.admin === currentUser?.username);
+    });
+
+  const handleRename = (newName: string) =>
+    run(async () => {
+      if (!chatId) return;
+      const trimmed = newName.trim();
+      if (!trimmed) return;
+      const data = await call(`/api/groups/${encodeURIComponent(chatId)}`, "PUT", { name: trimmed });
+      setName(data.name);
+      onGroupUpdated(chatId, { name: data.name });
+      setIsRenaming(false);
+    });
+
+  const handleLeave = () => {
+    if (!chatId) return;
+    if (!window.confirm("Tem certeza que deseja sair deste grupo?")) return;
+    run(async () => {
+      await call(`/api/groups/${encodeURIComponent(chatId)}/leave`, "POST");
+      onGroupRemoved(chatId);
+      onClose();
+    });
+  };
+
+  if (!isOpen || !chatId) return null;
+
+  const availableUsers = allUsers.filter(
+    (u) =>
+      u.username !== currentUser?.username &&
+      !members.some((m) => m.username === u.username) &&
+      u.username.toLowerCase().includes(userQuery.toLowerCase()),
+  );
+
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-2xl w-full max-w-md overflow-hidden shadow-2xl max-h-[90vh] flex flex-col">
+        <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
+          <h2 className="font-bold text-gray-800">Dados do Grupo</h2>
+          <button onClick={onClose} className="text-gray-500 hover:text-gray-700" title="Fechar">
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="p-4 overflow-y-auto custom-scrollbar space-y-4">
+          <div className="flex items-center gap-3">
+            <div className="w-16 h-16 rounded-full bg-emerald-100 overflow-hidden shrink-0 flex items-center justify-center">
+              {chat?.avatar ? (
+                <img src={chat.avatar} className="w-full h-full object-cover" referrerPolicy="no-referrer" alt="" />
+              ) : (
+                <Users size={28} className="text-emerald-600" />
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              {isRenaming ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleRename(name);
+                  }}
+                  className="flex gap-2"
+                >
+                  <input
+                    autoFocus
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    maxLength={60}
+                    className="flex-1 min-w-0 border border-gray-200 rounded-lg px-2 py-1.5 text-sm focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="bg-emerald-500 text-white px-2.5 rounded-lg text-sm disabled:opacity-50"
+                    title="Salvar"
+                  >
+                    <Check size={16} />
+                  </button>
+                </form>
+              ) : (
+                <div className="flex items-center gap-2 min-w-0">
+                  <h3 className="font-semibold text-gray-800 truncate">{name || chat?.name}</h3>
+                  {isAdmin && (
+                    <button
+                      onClick={() => {
+                        setName(name || chat?.name || "");
+                        setIsRenaming(true);
+                      }}
+                      className="text-gray-400 hover:text-emerald-600 shrink-0"
+                      title="Renomear grupo"
+                    >
+                      <ChevronDown size={16} className="rotate-[-90deg]" />
+                    </button>
+                  )}
+                </div>
+              )}
+              <p className="text-xs text-gray-500 mt-0.5">
+                {members.length} participante{members.length === 1 ? "" : "s"}
+                {isAdmin ? " · você é administrador" : ""}
+              </p>
+            </div>
+          </div>
+
+          {error && (
+            <p className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-lg px-3 py-2">{error}</p>
+          )}
+
+          {isAdmin && (
+            <div>
+              <button
+                onClick={() => setShowAddMembers((prev) => !prev)}
+                className="w-full flex items-center gap-2 text-sm font-medium text-emerald-600 bg-emerald-50 hover:bg-emerald-100 rounded-lg px-3 py-2 transition-colors"
+              >
+                <UserPlus size={16} />
+                Adicionar participantes
+              </button>
+              {showAddMembers && (
+                <div className="mt-2 border border-gray-200 rounded-lg overflow-hidden">
+                  <input
+                    autoFocus
+                    value={userQuery}
+                    onChange={(e) => setUserQuery(e.target.value)}
+                    placeholder="Buscar usuário..."
+                    className="w-full px-3 py-2 text-sm border-b border-gray-100 outline-none focus:bg-gray-50"
+                  />
+                  <div className="max-h-40 overflow-y-auto custom-scrollbar">
+                    {availableUsers.length === 0 ? (
+                      <p className="text-xs text-gray-500 text-center py-3">
+                        Nenhum usuário disponível
+                      </p>
+                    ) : (
+                      availableUsers.map((u) => (
+                        <button
+                          key={u.username}
+                          onClick={() => handleAdd(u.username)}
+                          disabled={busy}
+                          className="w-full flex items-center gap-2 px-3 py-2 hover:bg-gray-50 text-left disabled:opacity-50"
+                        >
+                          <div className="w-7 h-7 rounded-full bg-gray-200 overflow-hidden shrink-0 flex items-center justify-center">
+                            {u.avatar ? (
+                              <img src={u.avatar} className="w-full h-full object-cover" alt="" />
+                            ) : (
+                              <User size={14} className="text-gray-500" />
+                            )}
+                          </div>
+                          <span className="text-sm text-gray-700 truncate">{u.username}</span>
+                          <Plus size={14} className="ml-auto text-emerald-500 shrink-0" />
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div>
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-400 mb-2">
+              Participantes
+            </h4>
+            <div className="space-y-1">
+              {members.map((member) => {
+                const isMe = member.username === currentUser?.username;
+                return (
+                  <div
+                    key={member.username}
+                    className="flex items-center gap-3 p-2 rounded-lg hover:bg-gray-50 group"
+                  >
+                    <div className="w-9 h-9 rounded-full bg-gray-200 overflow-hidden shrink-0 relative flex items-center justify-center">
+                      {member.avatar ? (
+                        <img src={member.avatar} className="w-full h-full object-cover" alt="" />
+                      ) : (
+                        <User size={16} className="text-gray-500" />
+                      )}
+                      {member.isOnline && (
+                        <span className="absolute bottom-0 right-0 w-2.5 h-2.5 bg-green-500 border-2 border-white rounded-full" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm font-medium text-gray-800 truncate">
+                          {member.username}
+                          {isMe ? " (você)" : ""}
+                        </span>
+                        {member.isAdmin && (
+                          <span
+                            className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-600 bg-amber-50 border border-amber-100 rounded px-1.5 py-px shrink-0"
+                            title="Administrador"
+                          >
+                            <Crown size={10} /> Admin
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-gray-400">
+                        {member.isOnline ? "Online" : "Offline"}
+                      </span>
+                    </div>
+
+                    {isAdmin && !isMe && (
+                      <div className="flex gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                        {!member.isAdmin && (
+                          <button
+                            onClick={() => handleTransfer(member.username)}
+                            disabled={busy}
+                            title="Tornar administrador"
+                            className="p-1.5 rounded-full text-gray-400 hover:text-amber-600 hover:bg-amber-50 disabled:opacity-50"
+                          >
+                            <Crown size={15} />
+                          </button>
+                        )}
+                        <button
+                          onClick={() => handleRemove(member.username)}
+                          disabled={busy}
+                          title="Remover do grupo"
+                          className="p-1.5 rounded-full text-gray-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-50"
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="p-4 border-t border-gray-100 bg-gray-50">
+          <button
+            onClick={handleLeave}
+            disabled={busy}
+            className="w-full flex items-center justify-center gap-2 text-sm font-semibold text-red-600 bg-white border border-red-100 hover:bg-red-50 rounded-xl py-2.5 transition-colors disabled:opacity-50"
+          >
+            <LogOut size={16} />
+            Sair do grupo
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 // User Profile Modal
 const UserProfileModal = ({
   isOpen,
@@ -2642,7 +3434,7 @@ const UserProfileModal = ({
     formData.append("file", file);
 
     try {
-      const res = await fetch("/api/upload", {
+      const res = await apiFetch("/api/upload", {
         method: "POST",
         body: formData,
       });
@@ -2659,7 +3451,7 @@ const UserProfileModal = ({
     e.preventDefault();
     setIsLoading(true);
     try {
-      const res = await fetch("/api/user", {
+      const res = await apiFetch("/api/user", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2771,7 +3563,7 @@ const ContactListModal = ({
 
   useEffect(() => {
     if (isOpen && currentUser) {
-      fetch("/api/users")
+      apiFetch("/api/users")
         .then((res) => res.json())
         .then((data) => {
           setUsers(
@@ -2846,6 +3638,7 @@ export default function App() {
   const [authError, setAuthError] = useState("");
 
   const [chats, setChats] = useState<Chat[]>([]);
+  const chatsRef = useRef<Chat[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [socket, setSocket] = useState<WebSocket | null>(null);
@@ -2857,6 +3650,11 @@ export default function App() {
   const [isCreateGroupOpen, setIsCreateGroupOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [isContactListOpen, setIsContactListOpen] = useState(false);
+  const [isGroupInfoOpen, setIsGroupInfoOpen] = useState(false);
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() =>
+    loadNotificationPrefs(),
+  );
+  const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
   const [isConnected, setIsConnected] = useState(true);
   const peerRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
@@ -2888,8 +3686,17 @@ export default function App() {
 
   useEffect(() => {
     const storedUser = localStorage.getItem("chat_user");
-    if (storedUser) {
-      setCurrentUser(JSON.parse(storedUser));
+    const storedToken = localStorage.getItem("chat_token");
+    if (storedUser && storedToken) {
+      try {
+        setCurrentUser(JSON.parse(storedUser));
+      } catch {
+        localStorage.removeItem("chat_user");
+        localStorage.removeItem("chat_token");
+      }
+    } else {
+      localStorage.removeItem("chat_user");
+      localStorage.removeItem("chat_token");
     }
   }, []);
 
@@ -2910,6 +3717,8 @@ export default function App() {
         localStorage.setItem("chat_user", JSON.stringify(data.user));
         localStorage.setItem("chat_token", data.token);
         setCurrentUser(data.user);
+        // Ask for notification permission right after the login gesture.
+        if (notifPrefs.enabled) void requestNotificationPermission();
       } else {
         setAuthError(data.error);
       }
@@ -2919,6 +3728,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    endCall(false);
     localStorage.removeItem("chat_user");
     localStorage.removeItem("chat_token");
     setCurrentUser(null);
@@ -2929,9 +3739,103 @@ export default function App() {
     activeChatIdRef.current = activeChatId;
   }, [activeChatId]);
 
+  useEffect(() => {
+    chatsRef.current = chats;
+  }, [chats]);
+
+  /* --------------------------- Notifications ---------------------------- */
+
+  useEffect(() => {
+    notifPrefsRef.current = notifPrefs;
+    saveNotificationPrefs(notifPrefs);
+  }, [notifPrefs]);
+
+  // Tab badge: shows how many unread messages are waiting.
+  const totalUnread = chats.reduce((sum, chat) => sum + (chat.unreadCount || 0), 0);
+  useEffect(() => {
+    document.title = totalUnread > 0 ? `(${totalUnread}) ES-Chat Messenger` : "ES-Chat Messenger";
+  }, [totalUnread]);
+
+  const toggleNotifications = async () => {
+    if (!notifPrefs.enabled) {
+      // Enabling asks for permission while we still have a user gesture.
+      await requestNotificationPermission();
+      setNotifPrefs((prev) => ({ ...prev, enabled: true }));
+      if (notificationPermissionState() === "denied") {
+        alert(
+          "As notificações do navegador estão bloqueadas. Libere-as no cadeado da barra de endereço para recebê-las.",
+        );
+      }
+    } else {
+      setNotifPrefs((prev) => ({ ...prev, enabled: false }));
+    }
+  };
+
+  const toggleMuteChat = (chatId: string) => {
+    setNotifPrefs((prev) => ({
+      ...prev,
+      mutedChats: prev.mutedChats.includes(chatId)
+        ? prev.mutedChats.filter((id) => id !== chatId)
+        : [...prev.mutedChats, chatId],
+    }));
+  };
+
+  // Fires for messages that arrive while the conversation is not on screen.
+  const notifyIncomingMessage = (payload: Message) => {
+    const prefs = notifPrefsRef.current;
+    if (!prefs.enabled || payload.sender === currentUser?.username) return;
+    if (prefs.mutedChats.includes(payload.chatId)) return;
+
+    const isActiveChat = payload.chatId === activeChatIdRef.current;
+    const isInBackground = document.hidden;
+    if (!isInBackground && isActiveChat) return;
+
+    const chatName =
+      chatsRef.current.find((c) => c.id === payload.chatId)?.name || payload.sender;
+    const preview =
+      payload.type === "image"
+        ? "📷 Foto"
+        : payload.type === "video"
+          ? "📹 Vídeo"
+          : payload.type === "audio"
+            ? "🎵 Áudio"
+            : payload.type === "location"
+              ? "📍 Localização"
+              : payload.content;
+
+    playAlert("message");
+
+    if (isInBackground) {
+      showDesktopNotification({
+        title: chatName,
+        body: chatName !== payload.sender ? `${payload.sender}: ${preview}` : preview,
+        tag: payload.chatId,
+        onClick: () => {
+          window.focus();
+          setActiveChatId(payload.chatId);
+          setIsSidebarOpen(false);
+        },
+      });
+    }
+  };
+
+  /* ------------------------- Group management --------------------------- */
+
+  const handleGroupUpdated = (chatId: string, patch: Partial<Chat>) => {
+    setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, ...patch } : c)));
+  };
+
+  const handleGroupRemoved = (chatId: string) => {
+    setChats((prev) => prev.filter((c) => c.id !== chatId));
+    if (activeChatIdRef.current === chatId) {
+      setActiveChatId(null);
+      setIsSidebarOpen(true);
+    }
+  };
+
   const fetchStatuses = () => {
     if (currentUser) {
-      fetch(`/api/status?viewer=${currentUser.username}`)
+      apiFetch(`/api/status`)
         .then((res) => res.json())
         .then((data) => setStatuses(data));
     }
@@ -2939,6 +3843,8 @@ export default function App() {
 
   useEffect(() => {
     fetchStatuses();
+    const interval = setInterval(fetchStatuses, 5 * 60 * 1000);
+    return () => clearInterval(interval);
   }, [currentUser]);
 
   const handleStatusUpload = async (file: File, caption: string = "") => {
@@ -2946,28 +3852,31 @@ export default function App() {
       const formData = new FormData();
       formData.append("file", file);
 
-      const uploadRes = await fetch("/api/upload", {
+      const uploadRes = await apiFetch("/api/upload", {
         method: "POST",
         body: formData,
       });
+      if (!uploadRes.ok) throw new Error("Falha no upload do status");
       const uploadData = await uploadRes.json();
+      if (!uploadData.url) throw new Error("URL do status inválida");
 
       const type = file.type.startsWith("video/") ? "video" : "image";
 
-      await fetch("/api/status", {
+      const statusRes = await apiFetch("/api/status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          username: currentUser.username,
           mediaUrl: uploadData.url,
           type: type,
           caption: caption,
         }),
       });
+      if (!statusRes.ok) throw new Error("Falha ao publicar o status");
 
       fetchStatuses();
     } catch (err) {
       console.error("Failed to upload status", err);
+      alert("Não foi possível publicar o status. Tente novamente.");
     }
   };
 
@@ -2975,31 +3884,44 @@ export default function App() {
     if (!currentUser) return;
 
     // Fetch initial chats
-    fetch(`/api/chats?username=${currentUser.username}`)
+    apiFetch(`/api/chats`)
       .then((res) => res.json())
       .then((data) => setChats(data));
 
     let ws: WebSocket;
     let reconnectTimeout: NodeJS.Timeout;
+    let shouldReconnect = true;
+
+    const refreshChats = () => {
+      apiFetch(`/api/chats`)
+        .then((res) => res.json())
+        .then((data) => setChats(data))
+        .catch(() => {});
+    };
 
     const connectWebSocket = () => {
       // Setup WebSocket
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${protocol}//${window.location.host}`);
+      ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
 
       ws.onopen = () => {
         setIsConnected(true);
         ws.send(
           JSON.stringify({
             type: "user_online",
-            payload: { userId: currentUser.username },
+            payload: {
+              userId: currentUser.username,
+              token: localStorage.getItem("chat_token"),
+            },
           }),
         );
       };
 
       ws.onclose = () => {
         setIsConnected(false);
-        reconnectTimeout = setTimeout(connectWebSocket, 3000);
+        if (shouldReconnect) {
+          reconnectTimeout = setTimeout(connectWebSocket, 3000);
+        }
       };
 
       ws.onerror = () => {
@@ -3053,7 +3975,11 @@ export default function App() {
                         ? "📷 Foto"
                         : payload.type === "video"
                           ? "📹 Vídeo"
-                          : payload.content,
+                          : payload.type === "audio"
+                            ? "🎵 Áudio"
+                            : payload.type === "location"
+                              ? "📍 Localização"
+                              : payload.content,
                     last_timestamp: payload.timestamp,
                     unreadCount: payload.chatId !== activeChatIdRef.current && payload.sender !== currentUser.username ? (c.unreadCount || 0) + 1 : c.unreadCount,
                   }
@@ -3065,6 +3991,13 @@ export default function App() {
                 new Date(a.last_timestamp).getTime(),
             ),
         );
+
+        // The conversation may have been deleted locally; fetch it again.
+        if (!chatsRef.current.some((c) => c.id === payload.chatId)) {
+          refreshChats();
+        }
+
+        notifyIncomingMessage(payload);
       } else if (message.type === "user_typing") {
         const { chatId, isTyping } = message.payload;
         setTypingStatus((prev) => ({ ...prev, [chatId]: isTyping }));
@@ -3135,6 +4068,21 @@ export default function App() {
         setMessages((prev) =>
           prev.map((m) => (m.id === messageId ? { ...m, isDeleted: true } : m)),
         );
+      } else if (message.type === "clear_chat") {
+        const { chatId } = message.payload;
+        if (chatId === activeChatIdRef.current) setMessages([]);
+        setChats((prev) =>
+          prev.map((c) =>
+            c.id === chatId ? { ...c, last_message: "Nenhuma mensagem", unreadCount: 0 } : c,
+          ),
+        );
+      } else if (message.type === "delete_chat") {
+        const { chatId } = message.payload;
+        setChats((prev) => prev.filter((c) => c.id !== chatId));
+        if (chatId === activeChatIdRef.current) {
+          setActiveChatId(null);
+          setMessages([]);
+        }
       } else if (message.type === "user_status") {
         const { userId, isOnline, lastSeen } = message.payload;
         setChats((prev) =>
@@ -3145,8 +4093,7 @@ export default function App() {
       } else if (message.type === "new_user") {
         const newUser = message.payload;
         if (newUser.username !== currentUser.username) {
-          const participants = [currentUser.username, newUser.username].sort();
-          const id = `dm-${participants[0]}-${participants[1]}`;
+          const id = dmChatId(currentUser.username, newUser.username);
           const newChat: Chat = {
             id,
             name: newUser.username,
@@ -3175,11 +4122,72 @@ export default function App() {
         });
       } else if (message.type === "new_status") {
         const newStatus = message.payload;
-        setStatuses((prev) => [newStatus, ...prev]);
+        setStatuses((prev) =>
+          prev.some((s) => s.id === newStatus.id) ? prev : [newStatus, ...prev],
+        );
+      } else if (message.type === "status_deleted") {
+        const deletedId = message.payload?.id;
+        setStatuses((prev) => prev.filter((s) => s.id !== deletedId));
+        setActiveStatuses((prev) =>
+          prev ? prev.filter((s) => s.id !== deletedId) : prev,
+        );
+      } else if (message.type === "auth_error") {
+        handleLogout();
+      } else if (message.type === "group_updated") {
+        const { chatId, name, members, memberCount } = message.payload || {};
+        if (!chatId) return;
+
+        // I was removed from this group: drop it from my list entirely.
+        if (
+          Array.isArray(members) &&
+          !members.some((m: GroupMember) => m.username === currentUser.username)
+        ) {
+          handleGroupRemoved(chatId);
+          return;
+        }
+
+        setChats((prev) =>
+          prev.map((c) =>
+            c.id === chatId
+              ? {
+                  ...c,
+                  ...(name ? { name } : {}),
+                  ...(typeof memberCount === "number" ? { memberCount } : {}),
+                  ...(Array.isArray(members)
+                    ? {
+                        isAdmin: members.some(
+                          (m: GroupMember) =>
+                            m.username === currentUser.username && m.isAdmin,
+                        ),
+                      }
+                    : {}),
+                }
+              : c,
+          ),
+        );
+
+        // I was just added to a group that is not on my list yet.
+        if (Array.isArray(members) && !chatsRef.current.some((c) => c.id === chatId)) {
+          refreshChats();
+        }
+      } else if (message.type === "group_deleted") {
+        const { chatId } = message.payload || {};
+        if (chatId) handleGroupRemoved(chatId);
       } else if (message.type === "start_call") {
         const { chatId, from, to, offer } = message.payload || {};
         if (currentUser && to === currentUser.username) {
           setCallInfo({ active: false, incoming: true, from, to, chatId, offer });
+
+          const prefs = notifPrefsRef.current;
+          if (prefs.enabled && !(chatId && prefs.mutedChats.includes(chatId))) {
+            playAlert("call");
+            showDesktopNotification({
+              title: `Chamada de vídeo de ${from}`,
+              body: "Toque para atender",
+              tag: `call-${from}`,
+              onClick: () => window.focus(),
+            });
+          }
         }
       } else if (message.type === "accept_call") {
         const { to, answer } = message.payload || {};
@@ -3200,7 +4208,10 @@ export default function App() {
         if (!currentUser || to !== currentUser.username) return;
         setRemoteMediaState({ micOn: !!micOn, camOn: !!camOn });
       } else if (message.type === "end_call") {
-        endCall(false);
+        const { from, to } = message.payload || {};
+        const involvesMe =
+          from === currentUser.username || to === currentUser.username;
+        if (involvesMe) endCall(false);
       }
     };
 
@@ -3210,6 +4221,7 @@ export default function App() {
     connectWebSocket();
 
     return () => {
+      shouldReconnect = false;
       clearTimeout(reconnectTimeout);
       if (ws) ws.close();
     };
@@ -3217,7 +4229,7 @@ export default function App() {
 
   useEffect(() => {
     if (activeChatId && currentUser) {
-      fetch(`/api/messages/${activeChatId}`)
+      apiFetch(`/api/messages/${activeChatId}`)
         .then((res) => res.json())
         .then((data) => {
           setMessages(data);
@@ -3466,13 +4478,14 @@ export default function App() {
     }
   };
 
-  const createPeer = async (target: string) => {
+  const createPeer = async (target: string, chatIdOverride?: string) => {
+    const callChatId = chatIdOverride || activeChatId;
     let iceServers = [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
     ] as any[];
     try {
-      const res = await fetch("/api/ice");
+      const res = await apiFetch("/api/ice");
       const data = await res.json();
       if (Array.isArray(data.iceServers)) {
         iceServers = data.iceServers;
@@ -3480,12 +4493,12 @@ export default function App() {
     } catch {}
     const pc = new RTCPeerConnection({ iceServers });
     pc.onicecandidate = (e) => {
-      if (e.candidate && socket && activeChatId && currentUser) {
+      if (e.candidate && socket && callChatId && currentUser) {
         socket.send(
           JSON.stringify({
             type: "ice_candidate",
             payload: {
-              chatId: activeChatId,
+              chatId: callChatId,
               from: currentUser.username,
               to: target,
               candidate: e.candidate,
@@ -3553,13 +4566,38 @@ export default function App() {
     peerRef.current = pc;
   };
 
+  const sendMediaState = (
+    micOn: boolean,
+    camOn: boolean,
+    targetOverride?: string,
+    chatIdOverride?: string,
+  ) => {
+    if (!socket || !currentUser) return;
+    const target =
+      targetOverride ||
+      (callInfo.to && callInfo.to !== currentUser.username ? callInfo.to : callInfo.from);
+    if (!target) return;
+    socket.send(
+      JSON.stringify({
+        type: "media_state",
+        payload: {
+          chatId: chatIdOverride || callInfo.chatId,
+          from: currentUser.username,
+          to: target,
+          micOn,
+          camOn,
+        },
+      }),
+    );
+  };
+
   const startVideoCall = async () => {
     if (!socket || !currentUser || !activeChat || !otherUserInDM) {
       alert("Apenas chamadas diretas são suportadas");
       return;
     }
     await ensureLocalMedia();
-    await createPeer(otherUserInDM);
+    await createPeer(otherUserInDM, activeChat.id);
     if (!peerRef.current) return;
     const offer = await peerRef.current.createOffer();
     await peerRef.current.setLocalDescription(offer);
@@ -3576,12 +4614,13 @@ export default function App() {
     );
     setCallInfo({ active: false, incoming: false, from: currentUser.username, to: otherUserInDM, chatId: activeChat.id, offer });
     setCallStatus("Chamando");
+    sendMediaState(true, true, otherUserInDM, activeChat.id);
   };
 
   const acceptCall = async () => {
     if (!socket || !currentUser || !callInfo.offer || !callInfo.from) return;
     await ensureLocalMedia();
-    await createPeer(callInfo.from);
+    await createPeer(callInfo.from, callInfo.chatId);
     if (!peerRef.current) return;
     await peerRef.current.setRemoteDescription(
       new RTCSessionDescription(callInfo.offer),
@@ -3601,6 +4640,7 @@ export default function App() {
     );
     setCallInfo((prev) => ({ ...prev, active: true, incoming: false }));
     setCallStatus("Conectado");
+    sendMediaState(true, true, callInfo.from, callInfo.chatId);
   };
 
   const endCall = (notify: boolean = true) => {
@@ -3743,6 +4783,9 @@ export default function App() {
               onStatusUpload={handleStatusUpload}
               onProfileClick={() => setIsProfileOpen(true)}
               onNewChatClick={() => setIsContactListOpen(true)}
+              notificationsEnabled={notifPrefs.enabled}
+              onToggleNotifications={toggleNotifications}
+              mutedChats={notifPrefs.mutedChats}
             />
           </div>
 
@@ -3768,6 +4811,9 @@ export default function App() {
               onClearChat={handleClearChat}
               onDeleteChat={handleDeleteChat}
               onStartVideoCall={startVideoCall}
+              onOpenGroupInfo={() => setIsGroupInfoOpen(true)}
+              isMuted={notifPrefs.mutedChats.includes(activeChatId || "")}
+              onToggleMute={() => activeChatId && toggleMuteChat(activeChatId)}
             />
           </div>
         </div>
@@ -3790,13 +4836,12 @@ export default function App() {
             <div className="flex items-center gap-3">
               <button
                 onClick={() => {
-                  setIsMicOn((v) => {
-                    const nv = !v;
-                    if (localStreamRef.current) {
-                      localStreamRef.current.getAudioTracks().forEach((t) => (t.enabled = nv));
-                    }
-                    return nv;
-                  });
+                  const next = !isMicOn;
+                  setIsMicOn(next);
+                  if (localStreamRef.current) {
+                    localStreamRef.current.getAudioTracks().forEach((t) => (t.enabled = next));
+                  }
+                  sendMediaState(next, isCamOn);
                 }}
                 className={"p-2 rounded-full " + (isMicOn ? "bg-white/10" : "bg-red-600/70")}
                 title={isMicOn ? "Desligar microfone" : "Ligar microfone"}
@@ -3805,13 +4850,12 @@ export default function App() {
               </button>
               <button
                 onClick={() => {
-                  setIsCamOn((v) => {
-                    const nv = !v;
-                    if (localStreamRef.current) {
-                      localStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = nv));
-                    }
-                    return nv;
-                  });
+                  const next = !isCamOn;
+                  setIsCamOn(next);
+                  if (localStreamRef.current) {
+                    localStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = next));
+                  }
+                  sendMediaState(isMicOn, next);
                 }}
                 className={"p-2 rounded-full " + (isCamOn ? "bg-white/10" : "bg-red-600/70")}
                 title={isCamOn ? "Desligar câmera" : "Ligar câmera"}
@@ -4026,10 +5070,28 @@ export default function App() {
         onClose={() => setIsCreateGroupOpen(false)}
         currentUser={currentUser}
         onGroupCreated={(group) => {
-          setChats((prev) => [group, ...prev]);
+          setChats((prev) =>
+            prev.some((c) => c.id === group.id)
+              ? prev
+              : [group, ...prev].sort(
+                  (a, b) =>
+                    new Date(b.last_timestamp).getTime() -
+                    new Date(a.last_timestamp).getTime(),
+                ),
+          );
           setActiveChatId(group.id);
           setIsSidebarOpen(false);
         }}
+      />
+
+      {/* Group Management Modal */}
+      <GroupInfoModal
+        isOpen={isGroupInfoOpen && activeChat?.type === "group"}
+        onClose={() => setIsGroupInfoOpen(false)}
+        chat={activeChat}
+        currentUser={currentUser}
+        onGroupUpdated={handleGroupUpdated}
+        onGroupRemoved={handleGroupRemoved}
       />
 
       {/* User Profile Modal */}
@@ -4049,8 +5111,7 @@ export default function App() {
         onClose={() => setIsContactListOpen(false)}
         currentUser={currentUser}
         onChatStart={(userId) => {
-          const participants = [currentUser.username, userId].sort();
-          const id = `dm-${participants[0]}-${participants[1]}`;
+          const id = dmChatId(currentUser.username, userId);
           setActiveChatId(id);
           setIsContactListOpen(false);
           setIsSidebarOpen(false);

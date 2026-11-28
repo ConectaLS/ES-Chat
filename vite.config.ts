@@ -22,7 +22,8 @@ export default defineConfig(({mode}) => {
 	  
 // --- ADICIONE AS LINHAS ABAIXO ---
       allowedHosts: [
-        'eschat.serveousercontent.com'
+        'eschat.projetols.site',
+        '.projetols.site',
       ],
       // --------------------------------
     },

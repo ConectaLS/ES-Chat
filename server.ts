@@ -15,18 +15,58 @@ import jwt from "jsonwebtoken";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uploadDir = path.join(__dirname, "uploads");
 if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir);
+  fs.mkdirSync(uploadDir, { recursive: true });
 }
 
 const JWT_SECRET = process.env.JWT_SECRET || "a29e039252941c2d1f23da4e94637c00aab6a50a546e813120a963d6d560dc4c";
+if (!process.env.JWT_SECRET) {
+  console.warn("[auth] JWT_SECRET não definido. Usando segredo padrão de desenvolvimento.");
+}
+
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, uploadDir),
-  filename: (req, file, cb) => cb(null, Date.now() + "-" + file.originalname)
+  destination: (_req, _file, cb) => cb(null, uploadDir),
+  filename: (_req, file, cb) => {
+    const safeName = path
+      .basename(file.originalname)
+      .replace(/[^a-zA-Z0-9._-]/g, "_")
+      .slice(-80);
+    const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    cb(null, `${unique}-${safeName || "file"}`);
+  },
 });
-const upload = multer({ storage });
+
+const upload = multer({
+  storage,
+  limits: { fileSize: MAX_UPLOAD_BYTES },
+  fileFilter: (_req, file, cb) => {
+    // Only real media types are accepted. SVG (and HTML) are rejected because
+    // they can execute scripts when served from the app origin.
+    const allowed =
+      /^(image\/(jpeg|png|gif|webp|avif|heic|heif)|video\/(mp4|webm|quicktime)|audio\/(webm|mpeg|mp4|ogg|wav|x-wav))/i;
+    if (allowed.test(file.mimetype)) {
+      cb(null, true);
+      return;
+    }
+    cb(new Error("Tipo de arquivo não permitido"));
+  },
+});
 
 const db = new Database("chat.db");
+db.pragma("journal_mode = WAL");
+
+const nowIso = () => new Date().toISOString();
+
+function toIso(value: any): string {
+  if (!value) return new Date(0).toISOString();
+  if (value instanceof Date) return value.toISOString();
+  const raw = String(value).trim();
+  if (!raw) return new Date(0).toISOString();
+  const hasZone = /[zZ]$/.test(raw) || /[+-]\d{2}:?\d{2}$/.test(raw);
+  const parsed = new Date(hasZone ? raw : `${raw.replace(" ", "T")}Z`);
+  return Number.isNaN(parsed.getTime()) ? new Date(0).toISOString() : parsed.toISOString();
+}
 
 // Initialize database
 db.exec(`
@@ -52,27 +92,6 @@ db.exec(`
     last_timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
     avatar TEXT
   );
-`);
-
-try {
-  db.exec("ALTER TABLE messages ADD COLUMN status TEXT DEFAULT 'sent'");
-} catch (err) {
-  // Ignore if column already exists
-}
-try { db.exec("ALTER TABLE messages ADD COLUMN read_timestamp DATETIME"); } catch (err) {}
-try { db.exec("ALTER TABLE messages ADD COLUMN is_deleted INTEGER DEFAULT 0"); } catch (err) {}
-try { db.exec("ALTER TABLE messages ADD COLUMN reply_to_id INTEGER"); } catch (err) {}
-try { db.exec("ALTER TABLE messages ADD COLUMN thumbnail_url TEXT"); } catch (err) {}
-try { db.exec("ALTER TABLE users ADD COLUMN is_online INTEGER DEFAULT 0"); } catch (err) {}
-try { db.exec("ALTER TABLE users ADD COLUMN last_seen DATETIME"); } catch (err) {}
-try { db.exec("ALTER TABLE users ADD COLUMN bio TEXT"); } catch (err) {}
-try { db.exec("ALTER TABLE users ADD COLUMN dob TEXT"); } catch (err) {}
-try { db.exec("ALTER TABLE chats ADD COLUMN type TEXT DEFAULT 'global'"); } catch (err) {}
-
-// Reset online status on server start
-db.exec("UPDATE users SET is_online = 0");
-
-db.exec(`
   CREATE TABLE IF NOT EXISTS chat_members (
     chat_id TEXT,
     username TEXT,
@@ -102,70 +121,494 @@ db.exec(`
     viewed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(status_id, viewer)
   );
+  CREATE TABLE IF NOT EXISTS message_reads (
+    message_id INTEGER,
+    username TEXT,
+    read_at DATETIME,
+    PRIMARY KEY (message_id, username)
+  );
+  CREATE TABLE IF NOT EXISTS chat_clears (
+    chat_id TEXT,
+    username TEXT,
+    cleared_at DATETIME,
+    PRIMARY KEY (chat_id, username)
+  );
+  CREATE TABLE IF NOT EXISTS chat_hidden (
+    chat_id TEXT,
+    username TEXT,
+    hidden_at DATETIME,
+    PRIMARY KEY (chat_id, username)
+  );
 `);
 
-// Remove legacy seeded chats and their history for all users
+// Lightweight migrations for databases created by older versions.
+const addColumn = (sql: string) => {
+  try {
+    db.exec(sql);
+  } catch {
+    // Column already exists.
+  }
+};
+addColumn("ALTER TABLE messages ADD COLUMN status TEXT DEFAULT 'sent'");
+addColumn("ALTER TABLE messages ADD COLUMN read_timestamp DATETIME");
+addColumn("ALTER TABLE messages ADD COLUMN is_deleted INTEGER DEFAULT 0");
+addColumn("ALTER TABLE messages ADD COLUMN reply_to_id INTEGER");
+addColumn("ALTER TABLE messages ADD COLUMN thumbnail_url TEXT");
+addColumn("ALTER TABLE users ADD COLUMN is_online INTEGER DEFAULT 0");
+addColumn("ALTER TABLE users ADD COLUMN last_seen DATETIME");
+addColumn("ALTER TABLE users ADD COLUMN bio TEXT");
+addColumn("ALTER TABLE users ADD COLUMN dob TEXT");
+addColumn("ALTER TABLE chats ADD COLUMN type TEXT DEFAULT 'global'");
+addColumn("ALTER TABLE chat_members ADD COLUMN is_admin INTEGER DEFAULT 0");
+
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, timestamp);
+  CREATE INDEX IF NOT EXISTS idx_message_reads_user ON message_reads(username, message_id);
+  CREATE INDEX IF NOT EXISTS idx_status_views_status ON status_views(status_id);
+  CREATE INDEX IF NOT EXISTS idx_chat_members_chat ON chat_members(chat_id);
+`);
+
+// Groups created before roles existed have no admin. Promote the oldest member
+// (lowest rowid) so every group always has someone able to manage it.
+try {
+  const legacyGroups = db
+    .prepare(
+      `SELECT chat_id FROM chat_members
+       WHERE chat_id NOT IN (SELECT chat_id FROM chat_members WHERE is_admin = 1)
+       GROUP BY chat_id`,
+    )
+    .all() as any[];
+  const promote = db.transaction(() => {
+    for (const group of legacyGroups) {
+      const first = db
+        .prepare("SELECT username FROM chat_members WHERE chat_id = ? ORDER BY rowid ASC LIMIT 1")
+        .get(group.chat_id) as any;
+      if (first) {
+        db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(
+          group.chat_id,
+          first.username,
+        );
+      }
+    }
+  });
+  promote();
+} catch (err) {
+  console.error("Failed to assign legacy group admins:", err);
+}
+
+// Reset online status on server start.
+db.exec("UPDATE users SET is_online = 0");
+
+// Remove legacy seeded chats and their history for all users.
 db.prepare("DELETE FROM messages WHERE chat_id IN ('global','gemini')").run();
 db.prepare("DELETE FROM chat_members WHERE chat_id IN ('global','gemini')").run();
 db.prepare("DELETE FROM chats WHERE id IN ('global','gemini')").run();
 
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* -------------------------------------------------------------------------- */
+
+const dmChatId = (a: string, b: string) => `dm-${[a, b].sort().join("~")}`;
+const legacyDmChatId = (a: string, b: string) => `dm-${[a, b].sort().join("-")}`;
+
+function allUsernames(): string[] {
+  return (db.prepare("SELECT username FROM users").all() as any[]).map((u) => u.username);
+}
+
+function getChatParticipants(chatId: string): string[] {
+  if (!chatId) return [];
+  if (chatId.startsWith("dm-")) {
+    const senders = (db.prepare("SELECT DISTINCT sender FROM messages WHERE chat_id = ?").all(chatId) as any[])
+      .map((r) => r.sender)
+      .filter(Boolean);
+    const names = allUsernames();
+    const matched: string[] = [];
+    for (let i = 0; i < names.length; i++) {
+      for (let j = i + 1; j < names.length; j++) {
+        if (dmChatId(names[i], names[j]) === chatId) {
+          matched.push(names[i], names[j]);
+        }
+      }
+    }
+    return [...new Set([...senders, ...matched])];
+  }
+  return (db.prepare("SELECT username FROM chat_members WHERE chat_id = ?").all(chatId) as any[]).map(
+    (r) => r.username,
+  );
+}
+
+function isChatParticipant(chatId: string, username: string): boolean {
+  if (!chatId || !username) return false;
+  if (chatId.startsWith("dm-")) {
+    return getChatParticipants(chatId).includes(username);
+  }
+  return !!db
+    .prepare("SELECT 1 FROM chat_members WHERE chat_id = ? AND username = ?")
+    .get(chatId, username);
+}
+
+function isGroup(chatId: string): boolean {
+  return !!chatId && !chatId.startsWith("dm-") && !!db.prepare("SELECT 1 FROM chats WHERE id = ?").get(chatId);
+}
+
+function isAdminOf(chatId: string, username: string): boolean {
+  return !!db
+    .prepare("SELECT 1 FROM chat_members WHERE chat_id = ? AND username = ? AND is_admin = 1")
+    .get(chatId, username);
+}
+
+function groupMembers(chatId: string): any[] {
+  return db
+    .prepare(
+      `
+      SELECT cm.username, cm.is_admin, u.avatar, u.is_online, u.last_seen
+      FROM chat_members cm
+      LEFT JOIN users u ON u.username = cm.username
+      WHERE cm.chat_id = ?
+      ORDER BY cm.is_admin DESC, cm.username ASC
+    `,
+    )
+    .all(chatId)
+    .map((row: any) => ({
+      username: row.username,
+      isAdmin: !!row.is_admin,
+      avatar: row.avatar || null,
+      isOnline: !!row.is_online,
+      lastSeen: row.last_seen || null,
+    }));
+}
+
+// Keeps every group with at least one admin: promotes the oldest member when
+// the current admin leaves or is removed.
+function ensureGroupAdmin(chatId: string): void {
+  const hasAdmin = db
+    .prepare("SELECT 1 FROM chat_members WHERE chat_id = ? AND is_admin = 1 LIMIT 1")
+    .get(chatId);
+  if (hasAdmin) return;
+  const first = db
+    .prepare("SELECT username FROM chat_members WHERE chat_id = ? ORDER BY rowid ASC LIMIT 1")
+    .get(chatId) as any;
+  if (first) {
+    db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(
+      chatId,
+      first.username,
+    );
+  }
+}
+
+function chatIdsFor(username: string): string[] {
+  const dmIds = allUsernames()
+    .filter((u) => u !== username)
+    .map((u) => dmChatId(username, u));
+  const groupIds = (db.prepare("SELECT chat_id FROM chat_members WHERE username = ?").all(username) as any[]).map(
+    (r) => r.chat_id,
+  );
+  return [...new Set([...dmIds, ...groupIds])];
+}
+
+function friendsOf(username: string): string[] {
+  return allUsernames().filter(
+    (u) => u !== username && !!db.prepare("SELECT 1 FROM messages WHERE chat_id = ? LIMIT 1").get(dmChatId(username, u)),
+  );
+}
+
+function messagePreview(msg: any): string {
+  if (!msg) return "";
+  if (msg.is_deleted) return "🚫 Mensagem apagada";
+  switch (msg.type) {
+    case "image":
+      return "📷 Foto";
+    case "video":
+      return "📹 Vídeo";
+    case "audio":
+      return "🎵 Áudio";
+    case "location":
+      return "📍 Localização";
+    default:
+      return msg.content || "";
+  }
+}
+
+function getLastVisibleMessage(chatId: string, username: string): any {
+  return db
+    .prepare(
+      `
+      SELECT m.content, m.type, m.is_deleted, strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) as timestamp
+      FROM messages m
+      LEFT JOIN chat_clears cc ON cc.chat_id = m.chat_id AND cc.username = ?
+      WHERE m.chat_id = ?
+        AND (cc.cleared_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) > cc.cleared_at)
+      ORDER BY datetime(m.timestamp) DESC, m.id DESC
+      LIMIT 1
+    `,
+    )
+    .get(username, chatId);
+}
+
+function getUnreadCount(chatId: string, username: string): number {
+  const row = db
+    .prepare(
+      `
+      SELECT COUNT(*) as count
+      FROM messages m
+      LEFT JOIN chat_clears cc ON cc.chat_id = m.chat_id AND cc.username = ?
+      WHERE m.chat_id = ?
+        AND m.sender != ?
+        AND m.is_deleted = 0
+        AND (cc.cleared_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) > cc.cleared_at)
+        AND NOT EXISTS (
+          SELECT 1 FROM message_reads mr WHERE mr.message_id = m.id AND mr.username = ?
+        )
+    `,
+    )
+    .get(username, chatId, username, username) as any;
+  return row ? row.count : 0;
+}
+
+function getAuthUser(req: express.Request): any {
+  return (req as any).user;
+}
+
+const requireAuth: express.RequestHandler = (req, res, next) => {
+  const header = req.headers.authorization;
+  const token = header?.startsWith("Bearer ") ? header.slice(7) : "";
+  if (!token) {
+    res.status(401).json({ error: "Não autenticado" });
+    return;
+  }
+  try {
+    const payload = jwt.verify(token, JWT_SECRET) as any;
+    const user = db
+      .prepare("SELECT id, username, avatar, bio, is_online, last_seen FROM users WHERE username = ?")
+      .get(payload.username) as any;
+    if (!user) throw new Error("User not found");
+    (req as any).user = user;
+    next();
+  } catch {
+    res.status(401).json({ error: "Sessão inválida" });
+  }
+};
+
+// Older versions used "-" as the DM id separator. Because usernames may contain
+// hyphens, two different pairs could end up sharing the same chat id. Migrate
+// existing conversations to the collision-free separator before serving them.
+try {
+  const names = allUsernames();
+  const ids = new Set<string>();
+  for (const table of ["messages", "chat_clears", "chat_hidden"]) {
+    const rows = db.prepare(`SELECT DISTINCT chat_id FROM ${table} WHERE chat_id LIKE 'dm-%'`).all() as any[];
+    rows.forEach((row) => ids.add(String(row.chat_id)));
+  }
+
+  const migrateDmIds = db.transaction(() => {
+    for (const oldId of ids) {
+      if (oldId.includes("~")) continue;
+
+      const candidates: Array<[string, string]> = [];
+      for (let i = 0; i < names.length; i++) {
+        for (let j = i + 1; j < names.length; j++) {
+          if (legacyDmChatId(names[i], names[j]) === oldId) {
+            candidates.push([names[i], names[j]]);
+          }
+        }
+      }
+
+      let pair = candidates.length === 1 ? candidates[0] : undefined;
+      if (!pair && candidates.length > 1) {
+        const senders = new Set(
+          (db.prepare("SELECT DISTINCT sender FROM messages WHERE chat_id = ?").all(oldId) as any[])
+            .map((row) => row.sender)
+            .filter(Boolean),
+        );
+        pair = candidates.find(([a, b]) => [...senders].every((s) => s === a || s === b));
+      }
+      if (!pair) continue;
+
+      const newId = dmChatId(pair[0], pair[1]);
+      if (newId === oldId) continue;
+
+      db.prepare("UPDATE messages SET chat_id = ? WHERE chat_id = ?").run(newId, oldId);
+
+      const clears = db
+        .prepare("SELECT username, cleared_at FROM chat_clears WHERE chat_id = ?")
+        .all(oldId) as any[];
+      const insertClear = db.prepare(
+        "INSERT OR IGNORE INTO chat_clears (chat_id, username, cleared_at) VALUES (?, ?, ?)",
+      );
+      clears.forEach((row) => insertClear.run(newId, row.username, row.cleared_at));
+      db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(oldId);
+
+      const hidden = db
+        .prepare("SELECT username, hidden_at FROM chat_hidden WHERE chat_id = ?")
+        .all(oldId) as any[];
+      const insertHidden = db.prepare(
+        "INSERT OR IGNORE INTO chat_hidden (chat_id, username, hidden_at) VALUES (?, ?, ?)",
+      );
+      hidden.forEach((row) => insertHidden.run(newId, row.username, row.hidden_at));
+      db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(oldId);
+    }
+  });
+  migrateDmIds();
+} catch (err) {
+  console.error("Failed to migrate DM chat ids:", err);
+}
+
+// Backfill per-user read receipts for legacy DM messages that are already marked as read.
+try {
+  const legacyReads = db
+    .prepare("SELECT id, chat_id, sender, COALESCE(read_timestamp, timestamp) as ts FROM messages WHERE status = 'read'")
+    .all() as any[];
+  const insertRead = db.prepare(
+    "INSERT OR IGNORE INTO message_reads (message_id, username, read_at) VALUES (?, ?, ?)",
+  );
+  const backfill = db.transaction(() => {
+    for (const msg of legacyReads) {
+      if (!String(msg.chat_id || "").startsWith("dm-")) continue;
+      for (const participant of getChatParticipants(msg.chat_id)) {
+        if (participant !== msg.sender) {
+          insertRead.run(msg.id, participant, toIso(msg.ts));
+        }
+      }
+    }
+  });
+  backfill();
+} catch (err) {
+  console.error("Failed to backfill read receipts:", err);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Server                                                                     */
+/* -------------------------------------------------------------------------- */
+
 async function startServer() {
   const app = express();
   const server = createServer(app);
-  const wss = new WebSocketServer({ server });
+  const wss = new WebSocketServer({ server, path: "/ws" });
 
   app.use(express.json());
-  app.use("/uploads", express.static(uploadDir));
+  app.use("/uploads", express.static(uploadDir, {
+    setHeaders: (res) => {
+      res.setHeader("X-Content-Type-Options", "nosniff");
+    },
+  }));
 
-  // Auth Routes
+  const clientMap = new Map<WebSocket, string>();
+
+  const sendToUser = (username: string, payload: any) => {
+    const data = JSON.stringify(payload);
+    for (const [client, user] of clientMap.entries()) {
+      if (user === username && client.readyState === WebSocket.OPEN) {
+        client.send(data);
+      }
+    }
+  };
+
+  const sendToUsers = (usernames: string[], payload: any) => {
+    const targets = new Set(usernames);
+    const data = JSON.stringify(payload);
+    for (const [client, user] of clientMap.entries()) {
+      if (targets.has(user) && client.readyState === WebSocket.OPEN) {
+        client.send(data);
+      }
+    }
+  };
+
+  const broadcastAll = (payload: any) => {
+    const data = JSON.stringify(payload);
+    // Only authenticated sockets receive global events.
+    for (const [client] of clientMap.entries()) {
+      if (client.readyState === WebSocket.OPEN) client.send(data);
+    }
+  };
+
+  /* ------------------------------- Auth ---------------------------------- */
+
   app.post("/api/register", (req, res) => {
-    const { username, password } = req.body;
-    if (!username || !password) return res.status(400).json({ error: "Username and password required" });
-    
+    const username = String(req.body?.username || "").trim();
+    const password = String(req.body?.password || "");
+
+    if (username.length < 2 || username.length > 30) {
+      return res.status(400).json({ error: "O usuário deve ter entre 2 e 30 caracteres" });
+    }
+    if (!/^[\p{L}\p{N} ._-]+$/u.test(username)) {
+      return res.status(400).json({ error: "O usuário contém caracteres inválidos" });
+    }
+    if (password.length < 4) {
+      return res.status(400).json({ error: "A senha deve ter pelo menos 4 caracteres" });
+    }
+
     try {
+      const existing = db.prepare("SELECT 1 FROM users WHERE username = ?").get(username);
+      if (existing) return res.status(400).json({ error: "Nome de usuário já existe" });
+
       const hashedPassword = bcrypt.hashSync(password, 10);
-      const id = username.toLowerCase().replace(/\s+/g, '-');
-      const avatar = `https://picsum.photos/seed/${id}/100/100`;
-      
-      db.prepare("INSERT INTO users (id, username, password, avatar) VALUES (?, ?, ?, ?)").run(id, username, hashedPassword, avatar);
-      
+      const id = username.toLowerCase().replace(/\s+/g, "-");
+      const idExists = db.prepare("SELECT 1 FROM users WHERE id = ?").get(id);
+      if (idExists) return res.status(400).json({ error: "Nome de usuário já existe" });
+
+      const avatar = `https://picsum.photos/seed/${encodeURIComponent(id)}/100/100`;
+      db.prepare("INSERT INTO users (id, username, password, avatar, bio) VALUES (?, ?, ?, ?, '')").run(
+        id,
+        username,
+        hashedPassword,
+        avatar,
+      );
+
       const token = jwt.sign({ id, username, avatar }, JWT_SECRET);
-      const user = { id, username, avatar };
-      
-      // Broadcast new user
-      wss.clients.forEach((client) => {
-        if (client.readyState === WebSocket.OPEN) {
-          client.send(JSON.stringify({ type: 'new_user', payload: user }));
-        }
-      });
+      const user = { id, username, avatar, bio: "" };
+
+      broadcastAll({ type: "new_user", payload: user });
 
       res.json({ token, user });
     } catch (err) {
-      res.status(400).json({ error: "Username already exists" });
+      console.error("Register error:", err);
+      res.status(400).json({ error: "Não foi possível criar a conta" });
     }
   });
 
   app.post("/api/login", (req, res) => {
-    const { username, password } = req.body;
+    const username = String(req.body?.username || "").trim();
+    const password = String(req.body?.password || "");
     const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username) as any;
-    
+
     if (!user || !bcrypt.compareSync(password, user.password)) {
-      return res.status(401).json({ error: "Invalid credentials" });
+      return res.status(401).json({ error: "Usuário ou senha inválidos" });
     }
-    
+
     const token = jwt.sign({ id: user.id, username: user.username, avatar: user.avatar }, JWT_SECRET);
-    res.json({ token, user: { id: user.id, username: user.username, avatar: user.avatar } });
+    res.json({
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        avatar: user.avatar,
+        bio: user.bio || "",
+        dob: user.dob || null,
+      },
+    });
   });
 
-  app.get("/api/users", (req, res) => {
-    const users = db.prepare("SELECT id, username, avatar FROM users").all();
+  // Every API route below requires a valid token.
+  app.use("/api", requireAuth);
+
+  /* ------------------------------- Users --------------------------------- */
+
+  app.get("/api/users", (_req, res) => {
+    const users = db
+      .prepare(
+        "SELECT id, username, avatar, bio, is_online as isOnline, last_seen as lastSeen FROM users ORDER BY username COLLATE NOCASE",
+      )
+      .all();
     res.json(users);
   });
 
   app.get("/api/user/:username", (req, res) => {
-    const username = req.params.username;
-    const user = db.prepare("SELECT id, username, avatar, is_online, last_seen, bio, dob FROM users WHERE username = ?").get(username) as any;
-    if (!user) return res.status(404).json({ error: "User not found" });
+    const user = db
+      .prepare(
+        "SELECT id, username, avatar, is_online, last_seen, bio, dob FROM users WHERE username = ?",
+      )
+      .get(req.params.username) as any;
+    if (!user) return res.status(404).json({ error: "Usuário não encontrado" });
     res.json({
       id: user.id,
       username: user.username,
@@ -173,12 +616,42 @@ async function startServer() {
       isOnline: !!user.is_online,
       lastSeen: user.last_seen,
       bio: user.bio || "",
-      dob: user.dob || null
+      dob: user.dob || null,
     });
   });
 
-  // ICE servers (STUN/TURN) configuration endpoint
-  app.get("/api/ice", (req, res) => {
+  app.put("/api/user", (req, res) => {
+    const authUser = getAuthUser(req);
+    const { avatar, bio, dob } = req.body as { avatar?: string; bio?: string; dob?: string | null };
+    const current = db.prepare("SELECT * FROM users WHERE username = ?").get(authUser.username) as any;
+    if (!current) return res.status(404).json({ error: "Usuário não encontrado" });
+
+    const newAvatar = typeof avatar === "string" ? avatar.slice(0, 2000) : current.avatar;
+    const newBio = typeof bio === "string" ? bio.slice(0, 200) : current.bio;
+    const newDob = typeof dob === "string" ? dob.slice(0, 20) : dob === null ? null : current.dob;
+
+    db.prepare("UPDATE users SET avatar = ?, bio = ?, dob = ? WHERE username = ?").run(
+      newAvatar,
+      newBio,
+      newDob,
+      authUser.username,
+    );
+
+    const updated = db
+      .prepare("SELECT id, username, avatar, is_online, last_seen, bio, dob FROM users WHERE username = ?")
+      .get(authUser.username) as any;
+    res.json({
+      id: updated.id,
+      username: updated.username,
+      avatar: updated.avatar,
+      isOnline: !!updated.is_online,
+      lastSeen: updated.last_seen,
+      bio: updated.bio || "",
+      dob: updated.dob || null,
+    });
+  });
+
+  app.get("/api/ice", (_req, res) => {
     const iceServers: any[] = [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
@@ -187,242 +660,551 @@ async function startServer() {
     const turnUser = process.env.TURN_USERNAME;
     const turnCred = process.env.TURN_PASSWORD;
     if (turnUrl && turnUser && turnCred) {
-      iceServers.push({
-        urls: turnUrl,
-        username: turnUser,
-        credential: turnCred,
-      });
+      iceServers.push({ urls: turnUrl, username: turnUser, credential: turnCred });
     }
     res.json({ iceServers });
   });
 
-  app.put("/api/user", (req, res) => {
-    const { username, avatar, bio, dob } = req.body as { username: string; avatar?: string; bio?: string; dob?: string | null };
-    if (!username) return res.status(400).json({ error: "Username required" });
-    const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username) as any;
-    if (!user) return res.status(404).json({ error: "User not found" });
-    const newAvatar = typeof avatar === "string" ? avatar : user.avatar;
-    const newBio = typeof bio === "string" ? bio : user.bio;
-    const newDob = typeof dob === "string" ? dob : user.dob;
-    db.prepare("UPDATE users SET avatar = ?, bio = ?, dob = ? WHERE username = ?").run(newAvatar, newBio, newDob, username);
-    const updated = db.prepare("SELECT id, username, avatar, is_online, last_seen, bio, dob FROM users WHERE username = ?").get(username) as any;
-    res.json({
-      id: updated.id,
-      username: updated.username,
-      avatar: updated.avatar,
-      isOnline: !!updated.is_online,
-      lastSeen: updated.last_seen,
-      bio: updated.bio || "",
-      dob: updated.dob || null
-    });
-  });
+  /* ------------------------------- Status -------------------------------- */
 
-  // Status APIs
   app.post("/api/status", (req, res) => {
-    const { username, mediaUrl, type, caption } = req.body as { username: string; mediaUrl?: string; type?: string; caption?: string };
-    if (!username) return res.status(400).json({ error: "username required" });
-    const user = db.prepare("SELECT username FROM users WHERE username = ?").get(username) as any;
-    if (!user) return res.status(404).json({ error: "User not found" });
-    const hours = 24;
-    const expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
-    const statusType = (type || 'image').toLowerCase();
-    const media = statusType === 'text' ? '' : (mediaUrl || '');
-    const info = db.prepare("INSERT INTO statuses (username, type, media_url, caption, expires_at) VALUES (?, ?, ?, ?, ?)").run(username, statusType, media, caption || '', expiresAt);
-    const created = db.prepare("SELECT s.id, s.username, s.type, s.media_url as mediaUrl, s.caption, s.created_at as createdAt, s.expires_at as expiresAt, u.avatar FROM statuses s LEFT JOIN users u ON u.username = s.username WHERE s.id = ?").get(info.lastInsertRowid as number) as any;
-    // broadcast
-    wss.clients.forEach((client) => {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(JSON.stringify({ type: 'new_status', payload: created }));
-      }
-    });
+    const username = getAuthUser(req).username;
+    const { mediaUrl, type, caption } = req.body as {
+      mediaUrl?: string;
+      type?: string;
+      caption?: string;
+    };
+
+    const statusType = ["image", "video", "text"].includes(String(type)) ? String(type) : "image";
+    if (statusType !== "text" && !mediaUrl) {
+      return res.status(400).json({ error: "Mídia obrigatória para este tipo de status" });
+    }
+    if (statusType === "text" && !String(caption || "").trim()) {
+      return res.status(400).json({ error: "Texto obrigatório para status de texto" });
+    }
+
+    const createdAt = nowIso();
+    const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+    const media = statusType === "text" ? "" : String(mediaUrl).slice(0, 2000);
+
+    const info = db
+      .prepare(
+        "INSERT INTO statuses (username, type, media_url, caption, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(username, statusType, media, String(caption || "").slice(0, 500), createdAt, expiresAt);
+
+    const created = db
+      .prepare(
+        `
+        SELECT s.id, s.username, s.type, s.media_url as mediaUrl, s.caption,
+               strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at) as createdAt,
+               s.expires_at as expiresAt, u.avatar
+        FROM statuses s
+        LEFT JOIN users u ON u.username = s.username
+        WHERE s.id = ?
+      `,
+      )
+      .get(info.lastInsertRowid as number) as any;
+
+    sendToUsers([...friendsOf(username), username], { type: "new_status", payload: created });
     res.json({ success: true, status: created });
   });
 
   app.get("/api/status", (req, res) => {
-    const viewer = (req.query.viewer as string) || '';
-    // friends defined as users with at least one message exchange in DM with viewer
-    const friends = db.prepare(`
-      SELECT DISTINCT CASE 
-        WHEN m.chat_id LIKE ? THEN SUBSTR(m.chat_id, LENGTH(?) + 1)
-        WHEN m.chat_id LIKE ? THEN SUBSTR(m.chat_id, 4, LENGTH(m.chat_id) - LENGTH(?) - 3)
-        ELSE m.sender
-      END AS friend
-      FROM messages m
-      WHERE (m.chat_id LIKE ? OR m.chat_id LIKE ?)
-    `).all(`dm-${viewer}-%`, `dm-${viewer}-`, `dm-%-${viewer}`, `-${viewer}`, `dm-${viewer}-%`, `dm-%-${viewer}`) as any[];
-    const friendSet = new Set<string>(friends.map((f: any) => f.friend).filter((n: string) => !!n && n !== viewer));
-    // include self
-    friendSet.add(viewer);
-    const statuses = db.prepare(`
-      SELECT s.id, s.username, s.type, s.media_url as mediaUrl, s.caption, s.created_at as createdAt, s.expires_at as expiresAt, u.avatar
-      FROM statuses s
-      LEFT JOIN users u ON u.username = s.username
-      WHERE s.expires_at > CURRENT_TIMESTAMP
-      ORDER BY s.created_at DESC
-    `).all() as any[];
-    const ids = statuses.map(s => s.id);
-    let views: any[] = [];
-    if (ids.length) {
-      const placeholders = ids.map(() => '?').join(',');
-      views = db.prepare(`SELECT status_id, COUNT(*) as count FROM status_views WHERE status_id IN (${placeholders}) GROUP BY status_id`).all(...ids) as any[];
-    }
+    const viewer = getAuthUser(req).username;
+    const friendSet = new Set<string>([viewer, ...friendsOf(viewer)]);
+
+    const statuses = db
+      .prepare(
+        `
+        SELECT s.id, s.username, s.type, s.media_url as mediaUrl, s.caption,
+               strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at) as createdAt,
+               s.expires_at as expiresAt, u.avatar
+        FROM statuses s
+        LEFT JOIN users u ON u.username = s.username
+        WHERE datetime(s.expires_at) > datetime('now')
+        ORDER BY datetime(s.created_at) DESC
+      `,
+      )
+      .all() as any[];
+
+    const ids = statuses.map((s) => s.id);
     const countMap = new Map<number, number>();
-    views.forEach(v => countMap.set(v.status_id, v.count));
-    const viewerSet = new Set<number>(db.prepare(`SELECT status_id FROM status_views WHERE viewer = ?`).all(viewer).map((r: any) => r.status_id));
-    const visible = statuses.filter(s => friendSet.has(s.username)).map(s => ({
-      ...s,
-      viewCount: countMap.get(s.id) || 0,
-      viewedByViewer: viewerSet.has(s.id),
-      visibleToCount: s.username === viewer ? friendSet.size : null
-    }));
+    if (ids.length) {
+      const placeholders = ids.map(() => "?").join(",");
+      const views = db
+        .prepare(
+          `SELECT status_id, COUNT(*) as count FROM status_views WHERE status_id IN (${placeholders}) GROUP BY status_id`,
+        )
+        .all(...ids) as any[];
+      views.forEach((v) => countMap.set(v.status_id, v.count));
+    }
+
+    const viewerSet = new Set<number>(
+      (db.prepare("SELECT status_id FROM status_views WHERE viewer = ?").all(viewer) as any[]).map(
+        (r) => r.status_id,
+      ),
+    );
+
+    const visible = statuses
+      .filter((s) => friendSet.has(s.username))
+      .map((s) => ({
+        ...s,
+        viewCount: countMap.get(s.id) || 0,
+        viewedByViewer: viewerSet.has(s.id),
+        visibleToCount: s.username === viewer ? friendSet.size : null,
+      }));
+
     res.json(visible);
   });
 
   app.post("/api/status/view", (req, res) => {
-    const { statusId, viewer } = req.body as { statusId: number; viewer: string };
-    if (!statusId || !viewer) return res.status(400).json({ error: "statusId and viewer required" });
+    const viewer = getAuthUser(req).username;
+    const statusId = Number(req.body?.statusId);
+    if (!statusId) return res.status(400).json({ error: "statusId obrigatório" });
+
+    const status = db.prepare("SELECT id, username FROM statuses WHERE id = ?").get(statusId) as any;
+    if (!status) return res.status(404).json({ error: "Status não encontrado" });
+
+    if (status.username !== viewer && !friendsOf(viewer).includes(status.username)) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+
     try {
-      db.prepare("INSERT INTO status_views (status_id, viewer) VALUES (?, ?)").run(statusId, viewer);
-    } catch (err) {}
-    const countRow = db.prepare("SELECT COUNT(*) as count FROM status_views WHERE status_id = ?").get(statusId) as any;
+      db.prepare("INSERT OR IGNORE INTO status_views (status_id, viewer, viewed_at) VALUES (?, ?, ?)").run(
+        statusId,
+        viewer,
+        nowIso(),
+      );
+    } catch {
+      // Ignore duplicate view.
+    }
+
+    const countRow = db
+      .prepare("SELECT COUNT(*) as count FROM status_views WHERE status_id = ?")
+      .get(statusId) as any;
     res.json({ success: true, viewCount: countRow.count });
   });
 
   app.get("/api/status/viewers/:id", (req, res) => {
     const id = Number(req.params.id);
-    if (!id) return res.status(400).json({ error: "invalid id" });
-    const rows = db.prepare(`
-      SELECT sv.viewer as username, sv.viewed_at as viewedAt, u.avatar
-      FROM status_views sv
-      LEFT JOIN users u ON u.username = sv.viewer
-      WHERE sv.status_id = ?
-      ORDER BY sv.viewed_at DESC
-    `).all(id) as any[];
+    if (!id) return res.status(400).json({ error: "id inválido" });
+
+    const status = db.prepare("SELECT username FROM statuses WHERE id = ?").get(id) as any;
+    if (!status) return res.status(404).json({ error: "Status não encontrado" });
+    if (status.username !== getAuthUser(req).username) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+
+    const rows = db
+      .prepare(
+        `
+        SELECT sv.viewer as username,
+               strftime('%Y-%m-%dT%H:%M:%SZ', sv.viewed_at) as viewedAt,
+               u.avatar
+        FROM status_views sv
+        LEFT JOIN users u ON u.username = sv.viewer
+        WHERE sv.status_id = ?
+        ORDER BY datetime(sv.viewed_at) DESC
+      `,
+      )
+      .all(id) as any[];
     res.json(rows);
   });
-  
+
   app.delete("/api/status/:id", (req, res) => {
     const id = Number(req.params.id);
-    const username = (req.query.username as string) || '';
-    if (!id || !username) return res.status(400).json({ error: "id and username required" });
-    const row = db.prepare("SELECT username FROM statuses WHERE id = ?").get(id) as any;
-    if (!row) return res.status(404).json({ error: "Not found" });
-    if (row.username !== username) return res.status(403).json({ error: "Forbidden" });
+    if (!id) return res.status(400).json({ error: "id inválido" });
+
+    const row = db.prepare("SELECT username, media_url FROM statuses WHERE id = ?").get(id) as any;
+    if (!row) return res.status(404).json({ error: "Status não encontrado" });
+    if (row.username !== getAuthUser(req).username) {
+      return res.status(403).json({ error: "Acesso negado" });
+    }
+
     db.prepare("DELETE FROM status_views WHERE status_id = ?").run(id);
     db.prepare("DELETE FROM statuses WHERE id = ?").run(id);
+
+    if (row.media_url && String(row.media_url).startsWith("/uploads/")) {
+      const filePath = path.join(uploadDir, path.basename(String(row.media_url)));
+      fs.promises.unlink(filePath).catch(() => {});
+    }
+
+    sendToUsers([...friendsOf(row.username), row.username], {
+      type: "status_deleted",
+      payload: { id },
+    });
+
     res.json({ success: true });
   });
-  // API Routes
+
+  /* ------------------------------- Uploads -------------------------------- */
+
   app.post("/api/upload", upload.single("file"), (req, res) => {
-    if (!req.file) return res.status(400).json({ error: "No file uploaded" });
+    if (!req.file) return res.status(400).json({ error: "Nenhum arquivo enviado" });
     res.json({ url: `/uploads/${req.file.filename}` });
   });
 
+  /* -------------------------------- Chats --------------------------------- */
+
   app.post("/api/chats", (req, res) => {
-    const { id, name, avatar } = req.body;
+    const authUser = getAuthUser(req);
+    const { id, name, avatar } = req.body as { id?: string; name?: string; avatar?: string };
+    if (!id || !name) return res.status(400).json({ error: "id e name obrigatórios" });
     try {
-      db.prepare("INSERT INTO chats (id, name, avatar, last_message) VALUES (?, ?, ?, ?)").run(id, name, avatar || '', 'New chat started');
+      db.prepare(
+        "INSERT INTO chats (id, name, avatar, last_message, last_timestamp, type) VALUES (?, ?, ?, ?, ?, 'group')",
+      ).run(id, name, avatar || "", "Grupo criado", nowIso());
+      db.prepare("INSERT OR IGNORE INTO chat_members (chat_id, username) VALUES (?, ?)").run(
+        id,
+        authUser.username,
+      );
       res.json({ success: true });
-    } catch (err) {
-      res.status(400).json({ error: "Chat already exists" });
+    } catch {
+      res.status(400).json({ error: "Chat já existe" });
     }
   });
+
   app.get("/api/chats", (req, res) => {
-    const username = req.query.username as string;
-    
-    if (username) {
-      const chats = db.prepare(`
-        SELECT DISTINCT c.* FROM chats c
-        LEFT JOIN chat_members cm ON c.id = cm.chat_id
+    const username = getAuthUser(req).username;
+
+    const hidden = new Set<string>(
+      (db.prepare("SELECT chat_id FROM chat_hidden WHERE username = ?").all(username) as any[]).map(
+        (r) => r.chat_id,
+      ),
+    );
+
+    const groupRows = db
+      .prepare(
+        `
+        SELECT c.id, c.name, c.avatar, c.last_message,
+               strftime('%Y-%m-%dT%H:%M:%SZ', c.last_timestamp) as last_timestamp
+        FROM chats c
+        JOIN chat_members cm ON c.id = cm.chat_id
         WHERE cm.username = ? AND c.id NOT IN ('global','gemini')
-        ORDER BY last_timestamp DESC
-      `).all(username) as any[];
-      
-      const groupChats = chats.map(c => {
-        const unreadCount = db.prepare("SELECT COUNT(*) as count FROM messages WHERE chat_id = ? AND sender != ? AND status != 'read'").get(c.id, username) as any;
+        ORDER BY datetime(c.last_timestamp) DESC
+      `,
+      )
+      .all(username) as any[];
+
+    const groupChats = groupRows
+      .filter((c) => !hidden.has(c.id))
+      .map((c) => {
+        const last = getLastVisibleMessage(c.id, username);
+        const cleared = !!db
+          .prepare("SELECT 1 FROM chat_clears WHERE chat_id = ? AND username = ?")
+          .get(c.id, username);
+        const memberCount = (
+          db.prepare("SELECT COUNT(*) as count FROM chat_members WHERE chat_id = ?").get(c.id) as any
+        ).count;
         return {
-          ...c,
-          unreadCount: unreadCount ? unreadCount.count : 0
+          id: c.id,
+          name: c.name,
+          avatar: c.avatar,
+          type: "group",
+          isOnline: false,
+          memberCount,
+          isAdmin: isAdminOf(c.id, username),
+          last_message: last ? messagePreview(last) : cleared ? "Nenhuma mensagem" : c.last_message || "Grupo criado",
+          last_timestamp: last ? last.timestamp : c.last_timestamp,
+          unreadCount: getUnreadCount(c.id, username),
         };
       });
-      
-      const users = db.prepare("SELECT * FROM users WHERE username != ?").all(username) as any[];
-      
-      const dmChats = users.map(u => {
-        const participants = [username, u.username].sort();
-        const id = `dm-${participants[0]}-${participants[1]}`;
-        
-        const lastMsg = db.prepare("SELECT content, type, timestamp, is_deleted FROM messages WHERE chat_id = ? ORDER BY timestamp DESC LIMIT 1").get(id) as any;
-        const unreadCount = db.prepare("SELECT COUNT(*) as count FROM messages WHERE chat_id = ? AND sender != ? AND status != 'read'").get(id, username) as any;
-        
+
+    const users = db
+      .prepare("SELECT username, avatar, is_online, last_seen FROM users WHERE username != ?")
+      .all(username) as any[];
+
+    const dmChats = users
+      .map((u) => {
+        const id = dmChatId(username, u.username);
+        if (hidden.has(id)) return null;
+        const last = getLastVisibleMessage(id, username);
         return {
           id,
           name: u.username,
           avatar: u.avatar,
+          type: "dm",
           isOnline: !!u.is_online,
           lastSeen: u.last_seen,
-          last_message: lastMsg ? (lastMsg.is_deleted ? '🚫 Mensagem apagada' : (lastMsg.type === 'image' ? '📷 Foto' : lastMsg.type === 'video' ? '📹 Vídeo' : lastMsg.type === 'audio' ? '🎵 Áudio' : lastMsg.type === 'location' ? '📍 Localização' : lastMsg.content)) : 'Inicie uma conversa',
-          last_timestamp: lastMsg ? lastMsg.timestamp : new Date(0).toISOString(),
-          unreadCount: unreadCount ? unreadCount.count : 0
+          last_message: last ? messagePreview(last) : "Inicie uma conversa",
+          last_timestamp: last ? last.timestamp : new Date(0).toISOString(),
+          unreadCount: getUnreadCount(id, username),
         };
-      });
-      
-      const allChats = [...groupChats, ...dmChats].sort((a, b) => new Date(b.last_timestamp).getTime() - new Date(a.last_timestamp).getTime());
-      res.json(allChats);
-    } else {
-      const allChats = db.prepare("SELECT * FROM chats WHERE id NOT IN ('global','gemini') ORDER BY last_timestamp DESC").all();
-      res.json(allChats);
-    }
+      })
+      .filter(Boolean);
+
+    const allChats = [...groupChats, ...(dmChats as any[])].sort(
+      (a, b) => new Date(b.last_timestamp).getTime() - new Date(a.last_timestamp).getTime(),
+    );
+
+    res.json(allChats);
   });
 
-  app.post("/api/groups", (req, res) => {
-    const { name, members } = req.body;
-    const id = 'group-' + Date.now();
-    const avatar = `https://picsum.photos/seed/${id}/100/100`;
-    
+  app.post("/api/groups", (req, res) => {    const creator = getAuthUser(req).username;
+    const name = String(req.body?.name || "").trim();
+    const requestedMembers = Array.isArray(req.body?.members) ? req.body.members : [];
+    if (!name) return res.status(400).json({ error: "Nome do grupo obrigatório" });
+
+    const existingUsers = new Set(allUsernames());
+    const members = [
+      ...new Set(
+        [...requestedMembers, creator]
+          .map((m: any) => String(m))
+          .filter((m) => existingUsers.has(m)),
+      ),
+    ];
+
+    const id = `group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const avatar = `https://picsum.photos/seed/${encodeURIComponent(id)}/100/100`;
+    const createdAt = nowIso();
+
     try {
-      db.prepare("INSERT INTO chats (id, name, avatar, last_message, type) VALUES (?, ?, ?, ?, 'group')").run(id, name, avatar, 'Group created');
-      
-      const insertMember = db.prepare("INSERT INTO chat_members (chat_id, username) VALUES (?, ?)");
-      members.forEach((m: string) => insertMember.run(id, m));
-      
+      const insertGroup = db.transaction(() => {
+        db.prepare(
+          "INSERT INTO chats (id, name, avatar, last_message, last_timestamp, type) VALUES (?, ?, ?, ?, ?, 'group')",
+        ).run(id, name, avatar, "Grupo criado", createdAt);
+        const insertMember = db.prepare(
+          "INSERT OR IGNORE INTO chat_members (chat_id, username, is_admin) VALUES (?, ?, 0)",
+        );
+        members.forEach((m) => insertMember.run(id, m));
+        // The creator administers the group.
+        db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(id, creator);
+      });
+      insertGroup();
+
       const newGroup = {
         id,
         name,
         avatar,
-        last_message: 'Group created',
-        last_timestamp: new Date().toISOString(),
-        type: 'group',
-        members
+        type: "group",
+        last_message: "Grupo criado",
+        last_timestamp: createdAt,
+        members,
+        memberCount: members.length,
+        isAdmin: true,
+        unreadCount: 0,
       };
 
-      wss.clients.forEach((client) => {
-        if (client.readyState === WebSocket.OPEN) {
-          const userId = clientMap.get(client);
-          if (userId && members.includes(userId)) {
-            client.send(JSON.stringify({ type: 'new_group', payload: newGroup }));
-          }
-        }
-      });
-
+      sendToUsers(members, { type: "new_group", payload: newGroup });
       res.json({ success: true, group: newGroup });
     } catch (err) {
-      res.status(500).json({ error: "Failed to create group" });
+      console.error("Create group error:", err);
+      res.status(500).json({ error: "Falha ao criar grupo" });
     }
   });
 
+  /* --------------------------- Group management --------------------------- */
+
+  const loadGroup = (chatId: string) =>
+    db.prepare("SELECT id, name, avatar, type FROM chats WHERE id = ?").get(chatId) as any;
+
+  // Every group mutation answers with the same event so clients can refresh
+  // their member list, counters and admin badges in one place. `extra` carries
+  // users that no longer belong to the group but still need the update.
+  const notifyGroup = (chatId: string, payload: any, extra: string[] = []) =>
+    sendToUsers([...new Set([...getChatParticipants(chatId), ...extra])], payload);
+
+  app.get("/api/groups/:id/members", (req, res) => {
+    const username = getAuthUser(req).username;
+    const chatId = req.params.id;
+
+    if (!isGroup(chatId) || !isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a este grupo" });
+    }
+
+    const group = loadGroup(chatId);
+    res.json({
+      id: chatId,
+      name: group.name,
+      avatar: group.avatar,
+      members: groupMembers(chatId),
+      isAdmin: isAdminOf(chatId, username),
+    });
+  });
+
+  app.post("/api/groups/:id/members", (req, res) => {
+    const username = getAuthUser(req).username;
+    const chatId = req.params.id;
+    const target = String(req.body?.username || "").trim();
+
+    if (!isGroup(chatId) || !isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a este grupo" });
+    }
+    if (!isAdminOf(chatId, username)) {
+      return res.status(403).json({ error: "Apenas administradores adicionam participantes" });
+    }
+    if (!target) return res.status(400).json({ error: "Participante obrigatório" });
+    if (!db.prepare("SELECT 1 FROM users WHERE username = ?").get(target)) {
+      return res.status(404).json({ error: "Usuário não encontrado" });
+    }
+    if (isChatParticipant(chatId, target)) {
+      return res.status(409).json({ error: "Usuário já está no grupo" });
+    }
+
+    db.prepare("INSERT INTO chat_members (chat_id, username, is_admin) VALUES (?, ?, 0)").run(chatId, target);
+
+    const added = groupMembers(chatId).find((m) => m.username === target);
+    const members = groupMembers(chatId);
+    notifyGroup(chatId, {
+      type: "group_updated",
+      payload: { chatId, members, memberCount: members.length },
+    });
+    res.json({ success: true, member: added, members, memberCount: members.length });
+  });
+
+  app.delete("/api/groups/:id/members/:username", (req, res) => {
+    const username = getAuthUser(req).username;
+    const chatId = req.params.id;
+    const target = req.params.username;
+
+    if (!isGroup(chatId) || !isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a este grupo" });
+    }
+    if (username !== target && !isAdminOf(chatId, username)) {
+      return res.status(403).json({ error: "Apenas administradores removem participantes" });
+    }
+    if (!isChatParticipant(chatId, target)) {
+      return res.status(404).json({ error: "Participante não encontrado" });
+    }
+
+    // Snapshot before the delete: removed members must receive the event too.
+    const previous = getChatParticipants(chatId);
+    db.prepare("DELETE FROM chat_members WHERE chat_id = ? AND username = ?").run(chatId, target);
+    ensureGroupAdmin(chatId);
+
+    const members = groupMembers(chatId);
+
+    if (members.length === 0) {
+      // Last member gone: the group disappears with its history.
+      db.prepare("DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(chatId);
+      db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chats WHERE id = ?").run(chatId);
+      sendToUsers(previous, { type: "group_deleted", payload: { chatId } });
+      res.json({ success: true, deleted: true });
+      return;
+    }
+
+    notifyGroup(
+      chatId,
+      { type: "group_updated", payload: { chatId, members, memberCount: members.length } },
+      previous,
+    );
+    res.json({ success: true, members, memberCount: members.length });
+  });
+
+  app.post("/api/groups/:id/leave", (req, res) => {
+    const username = getAuthUser(req).username;
+    const chatId = req.params.id;
+
+    if (!isGroup(chatId) || !isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a este grupo" });
+    }
+
+    const previous = getChatParticipants(chatId);
+    db.prepare("DELETE FROM chat_members WHERE chat_id = ? AND username = ?").run(chatId, username);
+    ensureGroupAdmin(chatId);
+
+    const members = groupMembers(chatId);
+
+    if (members.length === 0) {
+      db.prepare("DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(chatId);
+      db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chats WHERE id = ?").run(chatId);
+      sendToUsers(previous, { type: "group_deleted", payload: { chatId } });
+      res.json({ success: true, deleted: true });
+      return;
+    }
+
+    notifyGroup(
+      chatId,
+      { type: "group_updated", payload: { chatId, members, memberCount: members.length } },
+      previous,
+    );
+    res.json({ success: true, members, memberCount: members.length });
+  });
+
+  app.put("/api/groups/:id", (req, res) => {
+    const username = getAuthUser(req).username;
+    const chatId = req.params.id;
+    const name = String(req.body?.name || "").trim();
+
+    if (!isGroup(chatId) || !isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a este grupo" });
+    }
+    if (!isAdminOf(chatId, username)) {
+      return res.status(403).json({ error: "Apenas administradores renomeiam o grupo" });
+    }
+    if (!name) return res.status(400).json({ error: "Nome obrigatório" });
+
+    db.prepare("UPDATE chats SET name = ? WHERE id = ?").run(name.slice(0, 60), chatId);
+    notifyGroup(chatId, { type: "group_updated", payload: { chatId, name: name.slice(0, 60) } });
+    res.json({ success: true, name: name.slice(0, 60) });
+  });
+
+  app.post("/api/groups/:id/admin", (req, res) => {
+    const username = getAuthUser(req).username;
+    const chatId = req.params.id;
+    const target = String(req.body?.username || "").trim();
+
+    if (!isGroup(chatId) || !isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a este grupo" });
+    }
+    if (!isAdminOf(chatId, username)) {
+      return res.status(403).json({ error: "Apenas administradores transferem a administração" });
+    }
+    if (!isChatParticipant(chatId, target)) {
+      return res.status(404).json({ error: "Participante não encontrado" });
+    }
+
+    const transfer = db.transaction(() => {
+      db.prepare("UPDATE chat_members SET is_admin = 0 WHERE chat_id = ?").run(chatId);
+      db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(chatId, target);
+    });
+    transfer();
+
+    notifyGroup(chatId, {
+      type: "group_updated",
+      payload: { chatId, members: groupMembers(chatId) },
+    });
+    res.json({ success: true, admin: target });
+  });
+
   app.get("/api/messages/:chatId", (req, res) => {
-    const messages = db.prepare(`
-      SELECT 
-        m.id, m.sender, m.content, m.timestamp, m.chat_id as chatId, m.type, m.media_url as mediaUrl, m.thumbnail_url as thumbnailUrl, m.status, m.read_timestamp as readTimestamp, m.is_deleted as isDeleted,
-        r.id as replyToId, r.sender as replyToSender, r.content as replyToContent, r.type as replyToType, r.thumbnail_url as replyToThumbnail
-      FROM messages m
-      LEFT JOIN messages r ON m.reply_to_id = r.id
-      WHERE m.chat_id = ?
-      ORDER BY m.timestamp ASC
-    `).all(req.params.chatId);
-    
-    const mappedMessages = messages.map((m: any) => ({
+    const username = getAuthUser(req).username;
+    const chatId = req.params.chatId;
+
+    if (!isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a esta conversa" });
+    }
+
+    const messages = db
+      .prepare(
+        `
+        SELECT
+          m.id, m.sender, m.content,
+          strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) as timestamp,
+          m.chat_id as chatId, m.type, m.media_url as mediaUrl, m.thumbnail_url as thumbnailUrl,
+          m.status,
+          strftime('%Y-%m-%dT%H:%M:%SZ', m.read_timestamp) as readTimestamp,
+          m.is_deleted as isDeleted,
+          r.id as replyToId, r.sender as replyToSender, r.content as replyToContent, r.type as replyToType,
+          r.thumbnail_url as replyToThumbnail
+        FROM messages m
+        LEFT JOIN messages r ON m.reply_to_id = r.id
+        LEFT JOIN chat_clears cc ON cc.chat_id = m.chat_id AND cc.username = ?
+        WHERE m.chat_id = ?
+          AND (cc.cleared_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) > cc.cleared_at)
+        ORDER BY datetime(m.timestamp) ASC, m.id ASC
+      `,
+      )
+      .all(username, chatId) as any[];
+
+    const mappedMessages: any[] = messages.map((m) => ({
       id: m.id,
       sender: m.sender,
       content: m.content,
@@ -434,33 +1216,35 @@ async function startServer() {
       status: m.status,
       readTimestamp: m.readTimestamp,
       isDeleted: !!m.isDeleted,
-      replyTo: m.replyToId ? {
-        id: m.replyToId,
-        sender: m.replyToSender,
-        content: m.replyToContent,
-        type: m.replyToType,
-        thumbnailUrl: m.replyToThumbnail
-      } : undefined
+      replyTo: m.replyToId
+        ? {
+            id: m.replyToId,
+            sender: m.replyToSender,
+            content: m.replyToContent,
+            type: m.replyToType,
+            thumbnailUrl: m.replyToThumbnail,
+          }
+        : undefined,
     }));
 
-    const messageIds = mappedMessages.map((m: any) => m.id);
+    const messageIds = mappedMessages.map((m) => m.id);
     if (messageIds.length > 0) {
-      const placeholders = messageIds.map(() => '?').join(',');
-      const reactions = db.prepare(`SELECT message_id, user_id as user, emoji FROM reactions WHERE message_id IN (${placeholders})`).all(...messageIds);
-      
-      const reactionsMap = new Map();
-      reactions.forEach((r: any) => {
-        if (!reactionsMap.has(r.message_id)) {
-          reactionsMap.set(r.message_id, []);
-        }
-        reactionsMap.get(r.message_id).push({ user: r.user, emoji: r.emoji });
+      const placeholders = messageIds.map(() => "?").join(",");
+      const reactions = db
+        .prepare(
+          `SELECT message_id, user_id as user, emoji FROM reactions WHERE message_id IN (${placeholders})`,
+        )
+        .all(...messageIds) as any[];
+      const reactionsMap = new Map<number, any[]>();
+      reactions.forEach((r) => {
+        if (!reactionsMap.has(r.message_id)) reactionsMap.set(r.message_id, []);
+        reactionsMap.get(r.message_id)!.push({ user: r.user, emoji: r.emoji });
       });
-      
-      mappedMessages.forEach((m: any) => {
+      mappedMessages.forEach((m) => {
         m.reactions = reactionsMap.get(m.id) || [];
       });
     } else {
-       mappedMessages.forEach((m: any) => {
+      mappedMessages.forEach((m) => {
         m.reactions = [];
       });
     }
@@ -468,77 +1252,132 @@ async function startServer() {
     res.json(mappedMessages);
   });
 
-  // WebSocket handling
-  const clientMap = new Map<WebSocket, string>();
+  /* ------------------------------ WebSocket ------------------------------- */
 
   wss.on("connection", (ws) => {
-    console.log("New client connected");
+    ws.on("error", (err) => {
+      console.error("WebSocket error:", err);
+    });
 
     ws.on("message", (data) => {
       try {
         const message = JSON.parse(data.toString());
-        
+        const sender = clientMap.get(ws);
+
         if (message.type === "user_online") {
-          const { userId } = message.payload;
-          clientMap.set(ws, userId);
-          db.prepare("UPDATE users SET is_online = 1 WHERE username = ?").run(userId);
-          
-          // Mark messages as delivered for this user
-          const undeliveredChats = db.prepare(`
-            SELECT DISTINCT m.chat_id, m.sender 
-            FROM messages m
-            LEFT JOIN chat_members cm ON m.chat_id = cm.chat_id
-            WHERE m.status = 'sent' AND m.sender != ? AND (
-              m.chat_id LIKE ? OR m.chat_id LIKE ? OR cm.username = ?
-            )
-          `).all(userId, `dm-${userId}-%`, `dm-%-${userId}`, userId) as any[];
-
-          if (undeliveredChats.length > 0) {
-            db.prepare(`
-              UPDATE messages 
-              SET status = 'delivered' 
-              WHERE status = 'sent' AND sender != ? AND (
-                chat_id LIKE ? OR chat_id LIKE ? OR chat_id IN (SELECT chat_id FROM chat_members WHERE username = ?)
-              )
-            `).run(userId, `dm-${userId}-%`, `dm-%-${userId}`, userId);
-
-            // Notify senders
-            undeliveredChats.forEach(chat => {
-              wss.clients.forEach((client) => {
-                if (client.readyState === WebSocket.OPEN) {
-                  client.send(JSON.stringify({
-                    type: 'messages_delivered',
-                    payload: { chatId: chat.chat_id, userId }
-                  }));
-                }
-              });
-            });
+          const token = String(message.payload?.token || "");
+          let username = "";
+          try {
+            const payload = jwt.verify(token, JWT_SECRET) as any;
+            username = String(payload?.username || "");
+          } catch {
+            ws.send(JSON.stringify({ type: "auth_error", payload: { error: "Sessão inválida" } }));
+            return;
           }
 
-          wss.clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify({ type: 'user_status', payload: { userId, isOnline: true } }));
-            }
-          });
-        } else if (message.type === "chat_message") {
-          const { sender, content, chatId, type, mediaUrl, replyToId, thumbnailUrl } = message.payload;
-          
-          // Save to DB (include thumbnail)
-          const stmt = db.prepare("INSERT INTO messages (sender, content, chat_id, type, media_url, reply_to_id, thumbnail_url) VALUES (?, ?, ?, ?, ?, ?, ?)");
-          const info = stmt.run(sender, content, chatId, type || 'text', mediaUrl || null, replyToId || null, thumbnailUrl || null);
-          
-          // Update chat last message
-          db.prepare("UPDATE chats SET last_message = ?, last_timestamp = CURRENT_TIMESTAMP WHERE id = ?").run(type === 'image' ? '📷 Photo' : type === 'video' ? '📹 Video' : type === 'audio' ? '🎵 Audio' : type === 'location' ? '📍 Location' : content, chatId);
+          if (!username || !db.prepare("SELECT 1 FROM users WHERE username = ?").get(username)) {
+            ws.send(JSON.stringify({ type: "auth_error", payload: { error: "Sessão inválida" } }));
+            return;
+          }
 
-          let replyTo = undefined;
+          if (clientMap.get(ws) === username) return;
+
+          const wasOnline = [...clientMap.values()].includes(username);
+          clientMap.set(ws, username);
+
+          if (!wasOnline) {
+            db.prepare("UPDATE users SET is_online = 1 WHERE username = ?").run(username);
+
+            // Mark pending messages as delivered for this user.
+            const chatIds = chatIdsFor(username);
+            if (chatIds.length) {
+              const placeholders = chatIds.map(() => "?").join(",");
+              const pending = db
+                .prepare(
+                  `SELECT DISTINCT chat_id FROM messages WHERE chat_id IN (${placeholders}) AND status = 'sent' AND sender != ?`,
+                )
+                .all(...chatIds, username) as any[];
+
+              db.prepare(
+                `UPDATE messages SET status = 'delivered' WHERE chat_id IN (${placeholders}) AND status = 'sent' AND sender != ?`,
+              ).run(...chatIds, username);
+
+              pending.forEach((row) => {
+                sendToUsers(getChatParticipants(row.chat_id), {
+                  type: "messages_delivered",
+                  payload: { chatId: row.chat_id, userId: username },
+                });
+              });
+            }
+
+            broadcastAll({ type: "user_status", payload: { userId: username, isOnline: true } });
+          }
+
+          return;
+        }
+
+        if (!sender) return;
+
+        if (message.type === "chat_message") {
+          const payload = message.payload || {};
+          const chatId = String(payload.chatId || "");
+          if (!chatId || !isChatParticipant(chatId, sender)) return;
+
+          const allowedTypes = ["text", "image", "audio", "location", "video"];
+          const type = allowedTypes.includes(payload.type) ? payload.type : "text";
+          const content = typeof payload.content === "string" ? payload.content.slice(0, 5000) : "";
+          const mediaUrl = typeof payload.mediaUrl === "string" ? payload.mediaUrl.slice(0, 2000) : null;
+          if (type === "text" && !content.trim()) return;
+          if (type === "location" && !content.trim() && !mediaUrl) return;
+          if (type !== "text" && type !== "location" && !mediaUrl) return;
+
+          let replyToId: number | null = null;
+          if (payload.replyToId) {
+            const replyMsg = db
+              .prepare("SELECT id, sender, content, type, thumbnail_url, chat_id FROM messages WHERE id = ?")
+              .get(Number(payload.replyToId)) as any;
+            if (replyMsg && replyMsg.chat_id === chatId) {
+              replyToId = replyMsg.id;
+            }
+          }
+
+          const timestamp = nowIso();
+          const info = db
+            .prepare(
+              "INSERT INTO messages (sender, content, chat_id, type, media_url, reply_to_id, thumbnail_url, timestamp, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sent')",
+            )
+            .run(
+              sender,
+              content,
+              chatId,
+              type,
+              mediaUrl,
+              replyToId,
+              typeof payload.thumbnailUrl === "string" ? payload.thumbnailUrl.slice(0, 2000) : null,
+              timestamp,
+            );
+
+          db.prepare("UPDATE chats SET last_message = ?, last_timestamp = ? WHERE id = ?").run(
+            messagePreview({ type, content, is_deleted: 0 }),
+            timestamp,
+            chatId,
+          );
+
+          // A new message makes a previously deleted DM chat visible again.
+          db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
+
+          let replyTo: any;
           if (replyToId) {
-            const replyMsg = db.prepare("SELECT id, sender, content, type FROM messages WHERE id = ?").get(replyToId) as any;
+            const replyMsg = db
+              .prepare("SELECT id, sender, content, type, thumbnail_url FROM messages WHERE id = ?")
+              .get(replyToId) as any;
             if (replyMsg) {
               replyTo = {
                 id: replyMsg.id,
                 sender: replyMsg.sender,
                 content: replyMsg.content,
-                type: replyMsg.type
+                type: replyMsg.type,
+                thumbnailUrl: replyMsg.thumbnail_url,
               };
             }
           }
@@ -550,138 +1389,244 @@ async function startServer() {
               sender,
               content,
               chatId,
-              type: type || 'text',
-              mediaUrl: mediaUrl || null,
-              thumbnailUrl: thumbnailUrl || null,
-              timestamp: new Date().toISOString(),
-              status: 'sent',
+              type,
+              mediaUrl,
+              thumbnailUrl: payload.thumbnailUrl || null,
+              timestamp,
+              status: "sent",
               isDeleted: false,
-              replyTo
-            }
+              replyTo,
+            },
           };
 
-          // Broadcast to all clients
-          wss.clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify(broadcastMessage));
-            }
-          });
-    } else if (message.type === "start_call" || message.type === "end_call" || message.type === "accept_call" || message.type === "ice_candidate" || message.type === "media_state") {
-      // Simple signaling: broadcast to others
-      wss.clients.forEach((client) => {
-        if (client.readyState === WebSocket.OPEN && client !== ws) {
-          client.send(JSON.stringify(message));
+          sendToUsers(getChatParticipants(chatId), broadcastMessage);
+          return;
         }
-      });
-        } else if (message.type === "user_typing") {
-          // Broadcast typing status to others
-          wss.clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN && client !== ws) {
-              client.send(JSON.stringify(message));
-            }
+
+        if (message.type === "user_typing") {
+          const { chatId, isTyping } = message.payload || {};
+          if (!chatId || !isChatParticipant(String(chatId), sender)) return;
+          const recipients = getChatParticipants(String(chatId)).filter((u) => u !== sender);
+          sendToUsers(recipients, {
+            type: "user_typing",
+            payload: { chatId, userId: sender, isTyping: !!isTyping },
           });
-        } else if (message.type === "messages_delivered") {
-          const { chatId, userId, messageId } = message.payload;
-          
-          // Update DB
+          return;
+        }
+
+        if (message.type === "messages_delivered") {
+          const { chatId, messageId } = message.payload || {};
+          if (!chatId || !isChatParticipant(String(chatId), sender)) return;
+
           if (messageId) {
-            db.prepare("UPDATE messages SET status = 'delivered' WHERE id = ? AND status = 'sent'").run(messageId);
+            db.prepare(
+              "UPDATE messages SET status = 'delivered' WHERE id = ? AND chat_id = ? AND sender != ? AND status = 'sent'",
+            ).run(Number(messageId), String(chatId), sender);
           } else {
-            db.prepare("UPDATE messages SET status = 'delivered' WHERE chat_id = ? AND sender != ? AND status = 'sent'").run(chatId, userId);
+            db.prepare(
+              "UPDATE messages SET status = 'delivered' WHERE chat_id = ? AND sender != ? AND status = 'sent'",
+            ).run(String(chatId), sender);
           }
-          
-          // Broadcast to all clients
-          wss.clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify(message));
-            }
+
+          sendToUsers(getChatParticipants(String(chatId)), {
+            type: "messages_delivered",
+            payload: { chatId, userId: sender, messageId },
           });
-        } else if (message.type === "messages_read") {
-          const { chatId, userId } = message.payload;
-          
-          const readTimestamp = new Date().toISOString();
-          // Update DB
-          db.prepare("UPDATE messages SET status = 'read', read_timestamp = ? WHERE chat_id = ? AND sender != ? AND status != 'read'").run(readTimestamp, chatId, userId);
-          
-          message.payload.readTimestamp = readTimestamp;
-          // Broadcast to all clients
-          wss.clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify(message));
-            }
+          return;
+        }
+
+        if (message.type === "messages_read") {
+          const { chatId } = message.payload || {};
+          if (!chatId || !isChatParticipant(String(chatId), sender)) return;
+
+          const readTimestamp = nowIso();
+          const unread = db
+            .prepare("SELECT id FROM messages WHERE chat_id = ? AND sender != ?")
+            .all(String(chatId), sender) as any[];
+          const insertRead = db.prepare(
+            "INSERT OR IGNORE INTO message_reads (message_id, username, read_at) VALUES (?, ?, ?)",
+          );
+          const markRead = db.transaction(() => {
+            unread.forEach((m) => insertRead.run(m.id, sender, readTimestamp));
           });
-        } else if (message.type === "delete_message") {
-          const { messageId } = message.payload;
-          db.prepare("UPDATE messages SET is_deleted = 1 WHERE id = ?").run(messageId);
-          wss.clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify(message));
-            }
+          markRead();
+
+          db.prepare(
+            "UPDATE messages SET status = 'read', read_timestamp = ? WHERE chat_id = ? AND sender != ? AND status != 'read'",
+          ).run(readTimestamp, String(chatId), sender);
+
+          sendToUsers(getChatParticipants(String(chatId)), {
+            type: "messages_read",
+            payload: {
+              chatId,
+              userId: sender,
+              readTimestamp,
+              messageIds: unread.map((m) => m.id),
+            },
           });
-        } else if (message.type === "add_reaction") {
-          const { messageId, emoji, userId } = message.payload;
+          return;
+        }
+
+        if (message.type === "delete_message") {
+          const messageId = Number(message.payload?.messageId);
+          if (!messageId) return;
+          const msg = db.prepare("SELECT id, sender, chat_id FROM messages WHERE id = ?").get(messageId) as any;
+          if (!msg || msg.sender !== sender) return;
+
+          db.prepare("UPDATE messages SET is_deleted = 1, content = '' WHERE id = ?").run(messageId);
+          db.prepare("DELETE FROM reactions WHERE message_id = ?").run(messageId);
+
+          sendToUsers(getChatParticipants(msg.chat_id), {
+            type: "delete_message",
+            payload: { messageId, chatId: msg.chat_id },
+          });
+          return;
+        }
+
+        if (message.type === "add_reaction") {
+          const messageId = Number(message.payload?.messageId);
+          const emoji = String(message.payload?.emoji || "").slice(0, 16);
+          if (!messageId || !emoji) return;
+          const msg = db.prepare("SELECT chat_id FROM messages WHERE id = ?").get(messageId) as any;
+          if (!msg || !isChatParticipant(msg.chat_id, sender)) return;
+
           try {
-            db.prepare("INSERT INTO reactions (message_id, user_id, emoji) VALUES (?, ?, ?)").run(messageId, userId, emoji);
-            wss.clients.forEach((client) => {
-              if (client.readyState === WebSocket.OPEN) {
-                client.send(JSON.stringify(message));
-              }
+            db.prepare("INSERT INTO reactions (message_id, user_id, emoji, timestamp) VALUES (?, ?, ?, ?)").run(
+              messageId,
+              sender,
+              emoji,
+              nowIso(),
+            );
+            sendToUsers(getChatParticipants(msg.chat_id), {
+              type: "add_reaction",
+              payload: { messageId, chatId: msg.chat_id, emoji, userId: sender },
             });
-          } catch (err) {
-            // Ignore duplicate reactions
+          } catch {
+            // Ignore duplicate reactions.
           }
-        } else if (message.type === "remove_reaction") {
-          const { messageId, emoji, userId } = message.payload;
-          db.prepare("DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?").run(messageId, userId, emoji);
-          wss.clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify(message));
-            }
+          return;
+        }
+
+        if (message.type === "remove_reaction") {
+          const messageId = Number(message.payload?.messageId);
+          const emoji = String(message.payload?.emoji || "").slice(0, 16);
+          if (!messageId || !emoji) return;
+          const msg = db.prepare("SELECT chat_id FROM messages WHERE id = ?").get(messageId) as any;
+          if (!msg || !isChatParticipant(msg.chat_id, sender)) return;
+
+          db.prepare("DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?").run(
+            messageId,
+            sender,
+            emoji,
+          );
+          sendToUsers(getChatParticipants(msg.chat_id), {
+            type: "remove_reaction",
+            payload: { messageId, chatId: msg.chat_id, emoji, userId: sender },
           });
-        } else if (message.type === "clear_chat") {
-          const { chatId } = message.payload;
-          db.prepare("DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(chatId);
-          db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
-          db.prepare("UPDATE chats SET last_message = '', last_timestamp = CURRENT_TIMESTAMP WHERE id = ?").run(chatId);
-          wss.clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify(message));
+          return;
+        }
+
+        if (message.type === "clear_chat") {
+          const chatId = String(message.payload?.chatId || "");
+          if (!chatId || !isChatParticipant(chatId, sender)) return;
+
+          db.prepare(
+            "INSERT INTO chat_clears (chat_id, username, cleared_at) VALUES (?, ?, ?) ON CONFLICT(chat_id, username) DO UPDATE SET cleared_at = excluded.cleared_at",
+          ).run(chatId, sender, nowIso());
+
+          sendToUser(sender, { type: "clear_chat", payload: { chatId } });
+          return;
+        }
+
+        if (message.type === "delete_chat") {
+          const chatId = String(message.payload?.chatId || "");
+          if (!chatId || !isChatParticipant(chatId, sender)) return;
+
+          if (chatId.startsWith("dm-")) {
+            db.prepare(
+              "INSERT INTO chat_hidden (chat_id, username, hidden_at) VALUES (?, ?, ?) ON CONFLICT(chat_id, username) DO UPDATE SET hidden_at = excluded.hidden_at",
+            ).run(chatId, sender, nowIso());
+          } else {
+            db.prepare("DELETE FROM chat_members WHERE chat_id = ? AND username = ?").run(chatId, sender);
+            const remaining = db
+              .prepare("SELECT COUNT(*) as count FROM chat_members WHERE chat_id = ?")
+              .get(chatId) as any;
+            if (!remaining?.count) {
+              db.prepare(
+                "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+              ).run(chatId);
+              db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
+              db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
+              db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
+              db.prepare("DELETE FROM chats WHERE id = ?").run(chatId);
             }
-          });
-        } else if (message.type === "delete_chat") {
-          const { chatId } = message.payload;
-          db.prepare("DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(chatId);
-          db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
-          db.prepare("DELETE FROM chat_members WHERE chat_id = ?").run(chatId);
-          db.prepare("DELETE FROM chats WHERE id = ?").run(chatId);
-          wss.clients.forEach((client) => {
-            if (client.readyState === WebSocket.OPEN) {
-              client.send(JSON.stringify(message));
+          }
+
+          sendToUser(sender, { type: "delete_chat", payload: { chatId } });
+          return;
+        }
+
+        if (
+          message.type === "start_call" ||
+          message.type === "accept_call" ||
+          message.type === "ice_candidate" ||
+          message.type === "media_state" ||
+          message.type === "end_call"
+        ) {
+          const target = String(message.payload?.to || "");
+          if (!target || target === sender) return;
+          if (!db.prepare("SELECT 1 FROM users WHERE username = ?").get(target)) return;
+
+          const callChatId = String(message.payload?.chatId || "");
+          if (callChatId) {
+            if (
+              !isChatParticipant(callChatId, sender) ||
+              !isChatParticipant(callChatId, target)
+            ) {
+              return;
             }
+          }
+
+          sendToUser(target, {
+            ...message,
+            payload: { ...message.payload, from: sender },
           });
+          return;
         }
       } catch (err) {
-        console.error("Error processing message:", err);
+        console.error("Error processing WebSocket message:", err);
       }
     });
 
     ws.on("close", () => {
-      console.log("Client disconnected");
       const userId = clientMap.get(ws);
-      if (userId) {
-        const lastSeen = new Date().toISOString();
+      if (!userId) return;
+      clientMap.delete(ws);
+
+      const stillOnline = [...clientMap.values()].includes(userId);
+      if (!stillOnline) {
+        const lastSeen = nowIso();
         db.prepare("UPDATE users SET is_online = 0, last_seen = ? WHERE username = ?").run(lastSeen, userId);
-        wss.clients.forEach((client) => {
-          if (client.readyState === WebSocket.OPEN) {
-            client.send(JSON.stringify({ type: 'user_status', payload: { userId, isOnline: false, lastSeen } }));
-          }
-        });
-        clientMap.delete(ws);
+        broadcastAll({ type: "user_status", payload: { userId, isOnline: false, lastSeen } });
       }
     });
   });
 
-  // Vite middleware for development
+  /* ------------------------------- Errors --------------------------------- */
+
+  app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) {
+      const message =
+        err.code === "LIMIT_FILE_SIZE" ? "Arquivo muito grande (máximo de 50MB)" : "Falha no upload";
+      return res.status(400).json({ error: message });
+    }
+    console.error("Request error:", err);
+    res.status(400).json({ error: err.message || "Erro na requisição" });
+  });
+
+  /* ------------------------------- Frontend -------------------------------- */
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -690,23 +1635,34 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(path.join(__dirname, "dist")));
-    app.get("*", (req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(__dirname, "dist", "index.html"));
     });
   }
 
   const PORT = Number(process.env.PORT) || 3000;
   const HOST = process.env.HOST || "::";
+  server.on("error", (err: any) => {
+    if (err?.code === "EADDRINUSE") {
+      console.error(`A porta ${PORT} já está em uso. Defina PORT com outra porta.`);
+    } else {
+      console.error("Server error:", err);
+    }
+    process.exit(1);
+  });
+
   server.listen(PORT, HOST, () => {
     console.log(`Server running on http://${HOST}:${PORT}`);
   });
 
-  // Periodic job to clean up expired statuses
+  // Periodic job to clean up expired statuses.
   setInterval(() => {
     try {
-      const expired = db.prepare("SELECT id FROM statuses WHERE expires_at <= CURRENT_TIMESTAMP").all() as any[];
+      const expired = db
+        .prepare("SELECT id FROM statuses WHERE datetime(expires_at) <= datetime('now')")
+        .all() as any[];
       if (expired.length) {
-        const ids = expired.map((e: any) => e.id);
+        const ids = expired.map((e) => e.id);
         const placeholders = ids.map(() => "?").join(",");
         db.prepare(`DELETE FROM status_views WHERE status_id IN (${placeholders})`).run(...ids);
         db.prepare(`DELETE FROM statuses WHERE id IN (${placeholders})`).run(...ids);
@@ -715,7 +1671,20 @@ async function startServer() {
     } catch (err) {
       console.error("Status cleanup job failed:", err);
     }
-  }, 60 * 60 * 1000); // hourly
+  }, 60 * 60 * 1000);
+
+  const shutdown = () => {
+    console.log("Shutting down...");
+    wss.close();
+    server.close(() => {
+      try {
+        db.close();
+      } catch {}
+      process.exit(0);
+    });
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
 
 startServer();

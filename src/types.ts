@@ -28,6 +28,19 @@ export interface Chat {
   isOnline?: boolean;
   lastSeen?: string;
   unreadCount?: number;
+  type?: 'dm' | 'group';
+  /** Groups only: how many people are in the group. */
+  memberCount?: number;
+  /** Groups only: whether the current user administers the group. */
+  isAdmin?: boolean;
+}
+
+export interface GroupMember {
+  username: string;
+  isAdmin: boolean;
+  avatar?: string | null;
+  isOnline?: boolean;
+  lastSeen?: string | null;
 }
 
 export type WSMessage = 
@@ -38,4 +51,6 @@ export type WSMessage =
   | { type: 'user_online'; payload: { userId: string } }
   | { type: 'user_status'; payload: { userId: string; isOnline: boolean; lastSeen?: string } }
   | { type: 'delete_message'; payload: { messageId: number; chatId: string } }
+  | { type: 'group_updated'; payload: { chatId: string; name?: string; members?: GroupMember[]; memberCount?: number } }
+  | { type: 'group_deleted'; payload: { chatId: string } }
   | { type: 'new_user'; payload: any };
