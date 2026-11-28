@@ -1,7 +1,5 @@
 {
   "name": "ES-Chat",
   "description": "A real-time chat application with WhatsApp-style interface.",
-  "requestFramePermissions": [
-    "microphone"
-  ]
+  "requestFramePermissions": ["microphone"]
 }

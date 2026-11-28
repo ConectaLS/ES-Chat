@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import "dotenv/config";
 import express from "express";
 import { createServer as createViteServer } from "vite";
 import { WebSocketServer, WebSocket } from "ws";
@@ -18,7 +18,8 @@ if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || "a29e039252941c2d1f23da4e94637c00aab6a50a546e813120a963d6d560dc4c";
+const JWT_SECRET =
+  process.env.JWT_SECRET || "a29e039252941c2d1f23da4e94637c00aab6a50a546e813120a963d6d560dc4c";
 if (!process.env.JWT_SECRET) {
   console.warn("[auth] JWT_SECRET não definido. Usando segredo padrão de desenvolvimento.");
 }
@@ -218,7 +219,9 @@ function allUsernames(): string[] {
 function getChatParticipants(chatId: string): string[] {
   if (!chatId) return [];
   if (chatId.startsWith("dm-")) {
-    const senders = (db.prepare("SELECT DISTINCT sender FROM messages WHERE chat_id = ?").all(chatId) as any[])
+    const senders = (
+      db.prepare("SELECT DISTINCT sender FROM messages WHERE chat_id = ?").all(chatId) as any[]
+    )
       .map((r) => r.sender)
       .filter(Boolean);
     const names = allUsernames();
@@ -232,9 +235,9 @@ function getChatParticipants(chatId: string): string[] {
     }
     return [...new Set([...senders, ...matched])];
   }
-  return (db.prepare("SELECT username FROM chat_members WHERE chat_id = ?").all(chatId) as any[]).map(
-    (r) => r.username,
-  );
+  return (
+    db.prepare("SELECT username FROM chat_members WHERE chat_id = ?").all(chatId) as any[]
+  ).map((r) => r.username);
 }
 
 function isChatParticipant(chatId: string, username: string): boolean {
@@ -248,7 +251,11 @@ function isChatParticipant(chatId: string, username: string): boolean {
 }
 
 function isGroup(chatId: string): boolean {
-  return !!chatId && !chatId.startsWith("dm-") && !!db.prepare("SELECT 1 FROM chats WHERE id = ?").get(chatId);
+  return (
+    !!chatId &&
+    !chatId.startsWith("dm-") &&
+    !!db.prepare("SELECT 1 FROM chats WHERE id = ?").get(chatId)
+  );
 }
 
 function isAdminOf(chatId: string, username: string): boolean {
@@ -300,15 +307,17 @@ function chatIdsFor(username: string): string[] {
   const dmIds = allUsernames()
     .filter((u) => u !== username)
     .map((u) => dmChatId(username, u));
-  const groupIds = (db.prepare("SELECT chat_id FROM chat_members WHERE username = ?").all(username) as any[]).map(
-    (r) => r.chat_id,
-  );
+  const groupIds = (
+    db.prepare("SELECT chat_id FROM chat_members WHERE username = ?").all(username) as any[]
+  ).map((r) => r.chat_id);
   return [...new Set([...dmIds, ...groupIds])];
 }
 
 function friendsOf(username: string): string[] {
   return allUsernames().filter(
-    (u) => u !== username && !!db.prepare("SELECT 1 FROM messages WHERE chat_id = ? LIMIT 1").get(dmChatId(username, u)),
+    (u) =>
+      u !== username &&
+      !!db.prepare("SELECT 1 FROM messages WHERE chat_id = ? LIMIT 1").get(dmChatId(username, u)),
   );
 }
 
@@ -379,7 +388,9 @@ const requireAuth: express.RequestHandler = (req, res, next) => {
   try {
     const payload = jwt.verify(token, JWT_SECRET) as any;
     const user = db
-      .prepare("SELECT id, username, avatar, bio, is_online, last_seen FROM users WHERE username = ?")
+      .prepare(
+        "SELECT id, username, avatar, bio, is_online, last_seen FROM users WHERE username = ?",
+      )
       .get(payload.username) as any;
     if (!user) throw new Error("User not found");
     (req as any).user = user;
@@ -396,7 +407,9 @@ try {
   const names = allUsernames();
   const ids = new Set<string>();
   for (const table of ["messages", "chat_clears", "chat_hidden"]) {
-    const rows = db.prepare(`SELECT DISTINCT chat_id FROM ${table} WHERE chat_id LIKE 'dm-%'`).all() as any[];
+    const rows = db
+      .prepare(`SELECT DISTINCT chat_id FROM ${table} WHERE chat_id LIKE 'dm-%'`)
+      .all() as any[];
     rows.forEach((row) => ids.add(String(row.chat_id)));
   }
 
@@ -456,7 +469,9 @@ try {
 // Backfill per-user read receipts for legacy DM messages that are already marked as read.
 try {
   const legacyReads = db
-    .prepare("SELECT id, chat_id, sender, COALESCE(read_timestamp, timestamp) as ts FROM messages WHERE status = 'read'")
+    .prepare(
+      "SELECT id, chat_id, sender, COALESCE(read_timestamp, timestamp) as ts FROM messages WHERE status = 'read'",
+    )
     .all() as any[];
   const insertRead = db.prepare(
     "INSERT OR IGNORE INTO message_reads (message_id, username, read_at) VALUES (?, ?, ?)",
@@ -486,11 +501,14 @@ async function startServer() {
   const wss = new WebSocketServer({ server, path: "/ws" });
 
   app.use(express.json());
-  app.use("/uploads", express.static(uploadDir, {
-    setHeaders: (res) => {
-      res.setHeader("X-Content-Type-Options", "nosniff");
-    },
-  }));
+  app.use(
+    "/uploads",
+    express.static(uploadDir, {
+      setHeaders: (res) => {
+        res.setHeader("X-Content-Type-Options", "nosniff");
+      },
+    }),
+  );
 
   const clientMap = new Map<WebSocket, string>();
 
@@ -547,12 +565,9 @@ async function startServer() {
       if (idExists) return res.status(400).json({ error: "Nome de usuário já existe" });
 
       const avatar = `https://picsum.photos/seed/${encodeURIComponent(id)}/100/100`;
-      db.prepare("INSERT INTO users (id, username, password, avatar, bio) VALUES (?, ?, ?, ?, '')").run(
-        id,
-        username,
-        hashedPassword,
-        avatar,
-      );
+      db.prepare(
+        "INSERT INTO users (id, username, password, avatar, bio) VALUES (?, ?, ?, ?, '')",
+      ).run(id, username, hashedPassword, avatar);
 
       const token = jwt.sign({ id, username, avatar }, JWT_SECRET);
       const user = { id, username, avatar, bio: "" };
@@ -575,7 +590,10 @@ async function startServer() {
       return res.status(401).json({ error: "Usuário ou senha inválidos" });
     }
 
-    const token = jwt.sign({ id: user.id, username: user.username, avatar: user.avatar }, JWT_SECRET);
+    const token = jwt.sign(
+      { id: user.id, username: user.username, avatar: user.avatar },
+      JWT_SECRET,
+    );
     res.json({
       token,
       user: {
@@ -623,7 +641,9 @@ async function startServer() {
   app.put("/api/user", (req, res) => {
     const authUser = getAuthUser(req);
     const { avatar, bio, dob } = req.body as { avatar?: string; bio?: string; dob?: string | null };
-    const current = db.prepare("SELECT * FROM users WHERE username = ?").get(authUser.username) as any;
+    const current = db
+      .prepare("SELECT * FROM users WHERE username = ?")
+      .get(authUser.username) as any;
     if (!current) return res.status(404).json({ error: "Usuário não encontrado" });
 
     const newAvatar = typeof avatar === "string" ? avatar.slice(0, 2000) : current.avatar;
@@ -638,7 +658,9 @@ async function startServer() {
     );
 
     const updated = db
-      .prepare("SELECT id, username, avatar, is_online, last_seen, bio, dob FROM users WHERE username = ?")
+      .prepare(
+        "SELECT id, username, avatar, is_online, last_seen, bio, dob FROM users WHERE username = ?",
+      )
       .get(authUser.username) as any;
     res.json({
       id: updated.id,
@@ -763,7 +785,9 @@ async function startServer() {
     const statusId = Number(req.body?.statusId);
     if (!statusId) return res.status(400).json({ error: "statusId obrigatório" });
 
-    const status = db.prepare("SELECT id, username FROM statuses WHERE id = ?").get(statusId) as any;
+    const status = db
+      .prepare("SELECT id, username FROM statuses WHERE id = ?")
+      .get(statusId) as any;
     if (!status) return res.status(404).json({ error: "Status não encontrado" });
 
     if (status.username !== viewer && !friendsOf(viewer).includes(status.username)) {
@@ -771,11 +795,9 @@ async function startServer() {
     }
 
     try {
-      db.prepare("INSERT OR IGNORE INTO status_views (status_id, viewer, viewed_at) VALUES (?, ?, ?)").run(
-        statusId,
-        viewer,
-        nowIso(),
-      );
+      db.prepare(
+        "INSERT OR IGNORE INTO status_views (status_id, viewer, viewed_at) VALUES (?, ?, ?)",
+      ).run(statusId, viewer, nowIso());
     } catch {
       // Ignore duplicate view.
     }
@@ -895,7 +917,9 @@ async function startServer() {
           .prepare("SELECT 1 FROM chat_clears WHERE chat_id = ? AND username = ?")
           .get(c.id, username);
         const memberCount = (
-          db.prepare("SELECT COUNT(*) as count FROM chat_members WHERE chat_id = ?").get(c.id) as any
+          db
+            .prepare("SELECT COUNT(*) as count FROM chat_members WHERE chat_id = ?")
+            .get(c.id) as any
         ).count;
         return {
           id: c.id,
@@ -905,7 +929,11 @@ async function startServer() {
           isOnline: false,
           memberCount,
           isAdmin: isAdminOf(c.id, username),
-          last_message: last ? messagePreview(last) : cleared ? "Nenhuma mensagem" : c.last_message || "Grupo criado",
+          last_message: last
+            ? messagePreview(last)
+            : cleared
+              ? "Nenhuma mensagem"
+              : c.last_message || "Grupo criado",
           last_timestamp: last ? last.timestamp : c.last_timestamp,
           unreadCount: getUnreadCount(c.id, username),
         };
@@ -941,7 +969,8 @@ async function startServer() {
     res.json(allChats);
   });
 
-  app.post("/api/groups", (req, res) => {    const creator = getAuthUser(req).username;
+  app.post("/api/groups", (req, res) => {
+    const creator = getAuthUser(req).username;
     const name = String(req.body?.name || "").trim();
     const requestedMembers = Array.isArray(req.body?.members) ? req.body.members : [];
     if (!name) return res.status(400).json({ error: "Nome do grupo obrigatório" });
@@ -969,7 +998,10 @@ async function startServer() {
         );
         members.forEach((m) => insertMember.run(id, m));
         // The creator administers the group.
-        db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(id, creator);
+        db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(
+          id,
+          creator,
+        );
       });
       insertGroup();
 
@@ -1042,7 +1074,10 @@ async function startServer() {
       return res.status(409).json({ error: "Usuário já está no grupo" });
     }
 
-    db.prepare("INSERT INTO chat_members (chat_id, username, is_admin) VALUES (?, ?, 0)").run(chatId, target);
+    db.prepare("INSERT INTO chat_members (chat_id, username, is_admin) VALUES (?, ?, 0)").run(
+      chatId,
+      target,
+    );
 
     const added = groupMembers(chatId).find((m) => m.username === target);
     const members = groupMembers(chatId);
@@ -1077,7 +1112,9 @@ async function startServer() {
 
     if (members.length === 0) {
       // Last member gone: the group disappears with its history.
-      db.prepare("DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(chatId);
+      db.prepare(
+        "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
       db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
       db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
       db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
@@ -1110,7 +1147,9 @@ async function startServer() {
     const members = groupMembers(chatId);
 
     if (members.length === 0) {
-      db.prepare("DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)").run(chatId);
+      db.prepare(
+        "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
       db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
       db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
       db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
@@ -1163,7 +1202,10 @@ async function startServer() {
 
     const transfer = db.transaction(() => {
       db.prepare("UPDATE chat_members SET is_admin = 0 WHERE chat_id = ?").run(chatId);
-      db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(chatId, target);
+      db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(
+        chatId,
+        target,
+      );
     });
     transfer();
 
@@ -1326,7 +1368,8 @@ async function startServer() {
           const allowedTypes = ["text", "image", "audio", "location", "video"];
           const type = allowedTypes.includes(payload.type) ? payload.type : "text";
           const content = typeof payload.content === "string" ? payload.content.slice(0, 5000) : "";
-          const mediaUrl = typeof payload.mediaUrl === "string" ? payload.mediaUrl.slice(0, 2000) : null;
+          const mediaUrl =
+            typeof payload.mediaUrl === "string" ? payload.mediaUrl.slice(0, 2000) : null;
           if (type === "text" && !content.trim()) return;
           if (type === "location" && !content.trim() && !mediaUrl) return;
           if (type !== "text" && type !== "location" && !mediaUrl) return;
@@ -1334,7 +1377,9 @@ async function startServer() {
           let replyToId: number | null = null;
           if (payload.replyToId) {
             const replyMsg = db
-              .prepare("SELECT id, sender, content, type, thumbnail_url, chat_id FROM messages WHERE id = ?")
+              .prepare(
+                "SELECT id, sender, content, type, thumbnail_url, chat_id FROM messages WHERE id = ?",
+              )
               .get(Number(payload.replyToId)) as any;
             if (replyMsg && replyMsg.chat_id === chatId) {
               replyToId = replyMsg.id;
@@ -1470,10 +1515,14 @@ async function startServer() {
         if (message.type === "delete_message") {
           const messageId = Number(message.payload?.messageId);
           if (!messageId) return;
-          const msg = db.prepare("SELECT id, sender, chat_id FROM messages WHERE id = ?").get(messageId) as any;
+          const msg = db
+            .prepare("SELECT id, sender, chat_id FROM messages WHERE id = ?")
+            .get(messageId) as any;
           if (!msg || msg.sender !== sender) return;
 
-          db.prepare("UPDATE messages SET is_deleted = 1, content = '' WHERE id = ?").run(messageId);
+          db.prepare("UPDATE messages SET is_deleted = 1, content = '' WHERE id = ?").run(
+            messageId,
+          );
           db.prepare("DELETE FROM reactions WHERE message_id = ?").run(messageId);
 
           sendToUsers(getChatParticipants(msg.chat_id), {
@@ -1491,12 +1540,9 @@ async function startServer() {
           if (!msg || !isChatParticipant(msg.chat_id, sender)) return;
 
           try {
-            db.prepare("INSERT INTO reactions (message_id, user_id, emoji, timestamp) VALUES (?, ?, ?, ?)").run(
-              messageId,
-              sender,
-              emoji,
-              nowIso(),
-            );
+            db.prepare(
+              "INSERT INTO reactions (message_id, user_id, emoji, timestamp) VALUES (?, ?, ?, ?)",
+            ).run(messageId, sender, emoji, nowIso());
             sendToUsers(getChatParticipants(msg.chat_id), {
               type: "add_reaction",
               payload: { messageId, chatId: msg.chat_id, emoji, userId: sender },
@@ -1514,11 +1560,9 @@ async function startServer() {
           const msg = db.prepare("SELECT chat_id FROM messages WHERE id = ?").get(messageId) as any;
           if (!msg || !isChatParticipant(msg.chat_id, sender)) return;
 
-          db.prepare("DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?").run(
-            messageId,
-            sender,
-            emoji,
-          );
+          db.prepare(
+            "DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
+          ).run(messageId, sender, emoji);
           sendToUsers(getChatParticipants(msg.chat_id), {
             type: "remove_reaction",
             payload: { messageId, chatId: msg.chat_id, emoji, userId: sender },
@@ -1547,7 +1591,10 @@ async function startServer() {
               "INSERT INTO chat_hidden (chat_id, username, hidden_at) VALUES (?, ?, ?) ON CONFLICT(chat_id, username) DO UPDATE SET hidden_at = excluded.hidden_at",
             ).run(chatId, sender, nowIso());
           } else {
-            db.prepare("DELETE FROM chat_members WHERE chat_id = ? AND username = ?").run(chatId, sender);
+            db.prepare("DELETE FROM chat_members WHERE chat_id = ? AND username = ?").run(
+              chatId,
+              sender,
+            );
             const remaining = db
               .prepare("SELECT COUNT(*) as count FROM chat_members WHERE chat_id = ?")
               .get(chatId) as any;
@@ -1579,10 +1626,7 @@ async function startServer() {
 
           const callChatId = String(message.payload?.chatId || "");
           if (callChatId) {
-            if (
-              !isChatParticipant(callChatId, sender) ||
-              !isChatParticipant(callChatId, target)
-            ) {
+            if (!isChatParticipant(callChatId, sender) || !isChatParticipant(callChatId, target)) {
               return;
             }
           }
@@ -1606,7 +1650,10 @@ async function startServer() {
       const stillOnline = [...clientMap.values()].includes(userId);
       if (!stillOnline) {
         const lastSeen = nowIso();
-        db.prepare("UPDATE users SET is_online = 0, last_seen = ? WHERE username = ?").run(lastSeen, userId);
+        db.prepare("UPDATE users SET is_online = 0, last_seen = ? WHERE username = ?").run(
+          lastSeen,
+          userId,
+        );
         broadcastAll({ type: "user_status", payload: { userId, isOnline: false, lastSeen } });
       }
     });
@@ -1618,7 +1665,9 @@ async function startServer() {
     if (!err) return next();
     if (err instanceof multer.MulterError) {
       const message =
-        err.code === "LIMIT_FILE_SIZE" ? "Arquivo muito grande (máximo de 50MB)" : "Falha no upload";
+        err.code === "LIMIT_FILE_SIZE"
+          ? "Arquivo muito grande (máximo de 50MB)"
+          : "Falha no upload";
       return res.status(400).json({ error: message });
     }
     console.error("Request error:", err);
@@ -1656,22 +1705,25 @@ async function startServer() {
   });
 
   // Periodic job to clean up expired statuses.
-  setInterval(() => {
-    try {
-      const expired = db
-        .prepare("SELECT id FROM statuses WHERE datetime(expires_at) <= datetime('now')")
-        .all() as any[];
-      if (expired.length) {
-        const ids = expired.map((e) => e.id);
-        const placeholders = ids.map(() => "?").join(",");
-        db.prepare(`DELETE FROM status_views WHERE status_id IN (${placeholders})`).run(...ids);
-        db.prepare(`DELETE FROM statuses WHERE id IN (${placeholders})`).run(...ids);
-        console.log(`Cleaned ${ids.length} expired statuses`);
+  setInterval(
+    () => {
+      try {
+        const expired = db
+          .prepare("SELECT id FROM statuses WHERE datetime(expires_at) <= datetime('now')")
+          .all() as any[];
+        if (expired.length) {
+          const ids = expired.map((e) => e.id);
+          const placeholders = ids.map(() => "?").join(",");
+          db.prepare(`DELETE FROM status_views WHERE status_id IN (${placeholders})`).run(...ids);
+          db.prepare(`DELETE FROM statuses WHERE id IN (${placeholders})`).run(...ids);
+          console.log(`Cleaned ${ids.length} expired statuses`);
+        }
+      } catch (err) {
+        console.error("Status cleanup job failed:", err);
       }
-    } catch (err) {
-      console.error("Status cleanup job failed:", err);
-    }
-  }, 60 * 60 * 1000);
+    },
+    60 * 60 * 1000,
+  );
 
   const shutdown = () => {
     console.log("Shutting down...");

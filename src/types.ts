@@ -4,9 +4,9 @@ export interface Message {
   content: string;
   timestamp: string;
   chatId: string;
-  type?: 'text' | 'image' | 'audio' | 'location' | 'video';
+  type?: "text" | "image" | "audio" | "location" | "video";
   mediaUrl?: string;
-  status?: 'sent' | 'delivered' | 'read';
+  status?: "sent" | "delivered" | "read";
   readTimestamp?: string;
   isDeleted?: boolean;
   error?: string;
@@ -15,7 +15,7 @@ export interface Message {
     id: number;
     sender: string;
     content: string;
-    type?: 'text' | 'image' | 'audio' | 'location' | 'video';
+    type?: "text" | "image" | "audio" | "location" | "video";
   };
 }
 
@@ -28,7 +28,7 @@ export interface Chat {
   isOnline?: boolean;
   lastSeen?: string;
   unreadCount?: number;
-  type?: 'dm' | 'group';
+  type?: "dm" | "group";
   /** Groups only: how many people are in the group. */
   memberCount?: number;
   /** Groups only: whether the current user administers the group. */
@@ -43,14 +43,17 @@ export interface GroupMember {
   lastSeen?: string | null;
 }
 
-export type WSMessage = 
-  | { type: 'chat_message'; payload: Message }
-  | { type: 'user_typing'; payload: { userId: string; chatId: string; isTyping: boolean } }
-  | { type: 'messages_delivered'; payload: { chatId: string; userId: string; messageId?: number } }
-  | { type: 'messages_read'; payload: { chatId: string; userId: string; readTimestamp?: string } }
-  | { type: 'user_online'; payload: { userId: string } }
-  | { type: 'user_status'; payload: { userId: string; isOnline: boolean; lastSeen?: string } }
-  | { type: 'delete_message'; payload: { messageId: number; chatId: string } }
-  | { type: 'group_updated'; payload: { chatId: string; name?: string; members?: GroupMember[]; memberCount?: number } }
-  | { type: 'group_deleted'; payload: { chatId: string } }
-  | { type: 'new_user'; payload: any };
+export type WSMessage =
+  | { type: "chat_message"; payload: Message }
+  | { type: "user_typing"; payload: { userId: string; chatId: string; isTyping: boolean } }
+  | { type: "messages_delivered"; payload: { chatId: string; userId: string; messageId?: number } }
+  | { type: "messages_read"; payload: { chatId: string; userId: string; readTimestamp?: string } }
+  | { type: "user_online"; payload: { userId: string } }
+  | { type: "user_status"; payload: { userId: string; isOnline: boolean; lastSeen?: string } }
+  | { type: "delete_message"; payload: { messageId: number; chatId: string } }
+  | {
+      type: "group_updated";
+      payload: { chatId: string; name?: string; members?: GroupMember[]; memberCount?: number };
+    }
+  | { type: "group_deleted"; payload: { chatId: string } }
+  | { type: "new_user"; payload: any };

@@ -72,9 +72,7 @@ export function playAlert(kind: "message" | "call" = "message") {
     const ctx = audioContext;
     const start = ctx.currentTime;
     const notes =
-      kind === "call"
-        ? [1046.5, 1046.5, 1318.5, 1046.5, 1318.5, 1567.98]
-        : [880, 1174.66];
+      kind === "call" ? [1046.5, 1046.5, 1318.5, 1046.5, 1318.5, 1567.98] : [880, 1174.66];
     const step = kind === "call" ? 0.18 : 0.14;
     const duration = kind === "call" ? 0.16 : 0.22;
 

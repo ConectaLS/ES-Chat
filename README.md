@@ -8,8 +8,7 @@ Aplicativo de chat em tempo real com interface estilo WhatsApp.
 
 ## Run Locally
 
-**Prerequisites:**  Node.js
-
+**Prerequisites:** Node.js
 
 1. Install dependencies:
    `npm install`
@@ -71,6 +70,7 @@ cd android && JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
   (`src/nativeNotifications.ts`); no navegador, `src/notifications.ts`
 
 ## Recursos
+
 - Mensagens com texto, foto, vídeo, áudio e localização
 - Status com imagem, vídeo e texto (expira em 24h)
 - Chamadas com sinalização básica (convite/aceitar/recusar)

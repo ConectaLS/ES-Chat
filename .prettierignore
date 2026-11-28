@@ -1,0 +1,26 @@
+# Build outputs and vendored code
+dist/
+build/
+node_modules/
+android/
+ios/
+coverage/
+
+# Binary and generated assets
+uploads/
+assets/
+icons/
+public/
+*.apk
+*.png
+*.jpg
+*.webp
+*.mp4
+*.db
+
+# Lockfiles and generated config
+package-lock.json
+android/app/src/main/assets/
+
+# Third-party styles already canonical
+src/index.css
