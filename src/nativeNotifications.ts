@@ -30,7 +30,7 @@ export async function initNativeNotifications(): Promise<boolean> {
     await LocalNotifications.createChannel({
       id: CHANNEL_ID,
       name: "Mensagens",
-      description: "Novas mensagens no ES-Chat",
+      description: "Novas mensagens no EaE instant",
       importance: 5,
       sound: "default",
       vibration: true,

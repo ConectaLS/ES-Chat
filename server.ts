@@ -75,6 +75,16 @@ setInterval(() => {
   }
 }, 60_000).unref();
 
+// Telefone normalizado para casamento de contatos: só dígitos, sem o55
+// inicial do Brasil quando o número tem 12-13 dígitos (55 + DDD + número).
+const normalizePhone = (value: string): string => {
+  const digits = String(value || "").replace(/\D/g, "");
+  if (digits.length >= 12 && digits.length <= 13 && digits.startsWith("55")) {
+    return digits.slice(2);
+  }
+  return digits;
+};
+
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, uploadDir),
   filename: (_req, file, cb) => {
@@ -191,6 +201,14 @@ db.exec(`
     hidden_at DATETIME,
     PRIMARY KEY (chat_id, username)
   );
+  CREATE TABLE IF NOT EXISTS contacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    label TEXT,
+    contact_username TEXT,
+    contact_phone TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
 `);
 
 // Lightweight migrations for databases created by older versions.
@@ -214,6 +232,8 @@ addColumn("ALTER TABLE chats ADD COLUMN type TEXT DEFAULT 'global'");
 addColumn("ALTER TABLE chat_members ADD COLUMN is_admin INTEGER DEFAULT 0");
 addColumn("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'");
 addColumn("ALTER TABLE users ADD COLUMN banned INTEGER DEFAULT 0");
+// Telefone usado para casar contatos salvos com contas registradas.
+addColumn("ALTER TABLE users ADD COLUMN phone TEXT");
 
 // A conta dona do projeto é sempre administradora do painel.
 db.prepare("UPDATE users SET role = 'admin' WHERE username = 'admin'").run();
@@ -445,7 +465,7 @@ const requireAuth: express.RequestHandler = (req, res, next) => {
     const payload = jwt.verify(token, JWT_SECRET) as any;
     const user = db
       .prepare(
-        "SELECT id, username, avatar, bio, dob, is_online, last_seen, role, banned FROM users WHERE username = ?",
+        "SELECT id, username, avatar, bio, dob, phone, is_online, last_seen, role, banned FROM users WHERE username = ?",
       )
       .get(payload.username) as any;
     if (!user) throw new Error("User not found");
@@ -635,6 +655,7 @@ async function startServer() {
   app.post("/api/register", rateLimit(60_000, 15, "register"), (req, res) => {
     const username = String(req.body?.username || "").trim();
     const password = String(req.body?.password || "");
+    const rawPhone = String(req.body?.phone || "").trim();
 
     if (username.length < 2 || username.length > 30) {
       return res.status(400).json({ error: "O usuário deve ter entre 2 e 30 caracteres" });
@@ -644,6 +665,10 @@ async function startServer() {
     }
     if (password.length < 4) {
       return res.status(400).json({ error: "A senha deve ter pelo menos 4 caracteres" });
+    }
+    const phone = normalizePhone(rawPhone);
+    if (rawPhone && (phone.length < 8 || phone.length > 15)) {
+      return res.status(400).json({ error: "Telefone inválido (8 a 15 dígitos)" });
     }
 
     try {
@@ -657,13 +682,28 @@ async function startServer() {
 
       const avatar = `https://picsum.photos/seed/${encodeURIComponent(id)}/100/100`;
       db.prepare(
-        "INSERT INTO users (id, username, password, avatar, bio) VALUES (?, ?, ?, ?, '')",
-      ).run(id, username, hashedPassword, avatar);
+        "INSERT INTO users (id, username, password, avatar, bio, phone) VALUES (?, ?, ?, ?, '', ?)",
+      ).run(id, username, hashedPassword, avatar, phone || null);
 
       const token = jwt.sign({ id, username, avatar }, JWT_SECRET, { expiresIn: "30d" });
       const user = { id, username, avatar, bio: "" };
 
       broadcastAll({ type: "new_user", payload: user });
+
+      // Avisar quem tinha este contato salvo (por username ou telefone) que a
+      // conta existe agora — o front mostra "Iniciar conversa".
+      const owners = db
+        .prepare(
+          `SELECT DISTINCT owner FROM contacts
+           WHERE (contact_username IS NOT NULL AND contact_username = ?)
+              OR (contact_phone IS NOT NULL AND contact_phone != '' AND contact_phone = ?)`,
+        )
+        .all(username, phone || "")
+        .map((r: any) => r.owner)
+        .filter((o: string) => o !== username);
+      if (owners.length > 0) {
+        sendToUsers(owners, { type: "contact_registered", payload: user });
+      }
 
       res.json({ token, user });
     } catch (err) {
@@ -716,6 +756,87 @@ async function startServer() {
     res.json(users);
   });
 
+  /* ------------------------------ Contatos ------------------------------- */
+
+  // Lista os contatos salvos do usuário, casados por username ou telefone com
+  // contas já registradas (registered=true => dá para iniciar conversa).
+  app.get("/api/contacts", (req, res) => {
+    const owner = getAuthUser(req).username;
+    const rows = db
+      .prepare("SELECT * FROM contacts WHERE owner = ? ORDER BY label COLLATE NOCASE")
+      .all(owner) as any[];
+    const contacts = rows.map((c) => {
+      const match = c.contact_username
+        ? (db
+            .prepare("SELECT username, avatar FROM users WHERE username = ? AND banned = 0")
+            .get(c.contact_username) as any)
+        : c.contact_phone
+          ? (db
+              .prepare(
+                "SELECT username, avatar FROM users WHERE phone = ? AND phone != '' AND banned = 0",
+              )
+              .get(c.contact_phone) as any)
+          : undefined;
+      return {
+        id: c.id,
+        label: c.label,
+        contactUsername: c.contact_username,
+        contactPhone: c.contact_phone,
+        registered: !!match,
+        username: match?.username || null,
+        avatar: match?.avatar || null,
+      };
+    });
+    res.json(contacts);
+  });
+
+  // Salva um contato por username OU telefone (pelo menos um dos dois).
+  app.post("/api/contacts", (req, res) => {
+    const owner = getAuthUser(req).username;
+    const label = String(req.body?.label || "")
+      .trim()
+      .slice(0, 60);
+    const contactUsername = String(req.body?.username || "").trim();
+    const rawPhone = String(req.body?.phone || "").trim();
+    const phone = normalizePhone(rawPhone);
+
+    if (!contactUsername && !phone) {
+      return res.status(400).json({ error: "Informe o username ou o telefone do contato" });
+    }
+    if (contactUsername.length > 30) {
+      return res.status(400).json({ error: "Username muito longo" });
+    }
+    if (rawPhone && phone.length < 8) {
+      return res.status(400).json({ error: "Telefone inválido (mínimo 8 dígitos)" });
+    }
+
+    const dup = db
+      .prepare(
+        `SELECT 1 FROM contacts WHERE owner = ?
+         AND COALESCE(contact_username, '') = COALESCE(?, '')
+         AND COALESCE(contact_phone, '') = COALESCE(?, '')`,
+      )
+      .get(owner, contactUsername || null, phone || null);
+    if (dup) return res.status(400).json({ error: "Contato já salvo" });
+
+    const info = db
+      .prepare(
+        "INSERT INTO contacts (owner, label, contact_username, contact_phone) VALUES (?, ?, ?, ?)",
+      )
+      .run(owner, label || contactUsername || phone, contactUsername || null, phone || null);
+
+    res.json({ success: true, id: info.lastInsertRowid });
+  });
+
+  app.delete("/api/contacts/:id", (req, res) => {
+    const owner = getAuthUser(req).username;
+    const info = db
+      .prepare("DELETE FROM contacts WHERE id = ? AND owner = ?")
+      .run(req.params.id, owner);
+    if (info.changes === 0) return res.status(404).json({ error: "Contato não encontrado" });
+    res.json({ success: true });
+  });
+
   app.get("/api/user/:username", (req, res) => {
     const user = db
       .prepare(
@@ -736,7 +857,12 @@ async function startServer() {
 
   app.put("/api/user", (req, res) => {
     const authUser = getAuthUser(req);
-    const { avatar, bio, dob } = req.body as { avatar?: string; bio?: string; dob?: string | null };
+    const { avatar, bio, dob, phone } = req.body as {
+      avatar?: string;
+      bio?: string;
+      dob?: string | null;
+      phone?: string;
+    };
     const current = db
       .prepare("SELECT * FROM users WHERE username = ?")
       .get(authUser.username) as any;
@@ -745,17 +871,27 @@ async function startServer() {
     const newAvatar = typeof avatar === "string" ? avatar.slice(0, 2000) : current.avatar;
     const newBio = typeof bio === "string" ? bio.slice(0, 200) : current.bio;
     const newDob = typeof dob === "string" ? dob.slice(0, 20) : dob === null ? null : current.dob;
+    // Telefone: string normalizada (só dígitos) ou mantém o atual; "" limpa.
+    let newPhone = current.phone;
+    if (typeof phone === "string") {
+      const digits = normalizePhone(phone);
+      if (digits && (digits.length < 8 || digits.length > 15)) {
+        return res.status(400).json({ error: "Telefone inválido (8 a 15 dígitos)" });
+      }
+      newPhone = digits || null;
+    }
 
-    db.prepare("UPDATE users SET avatar = ?, bio = ?, dob = ? WHERE username = ?").run(
+    db.prepare("UPDATE users SET avatar = ?, bio = ?, dob = ?, phone = ? WHERE username = ?").run(
       newAvatar,
       newBio,
       newDob,
+      newPhone,
       authUser.username,
     );
 
     const updated = db
       .prepare(
-        "SELECT id, username, avatar, is_online, last_seen, bio, dob FROM users WHERE username = ?",
+        "SELECT id, username, avatar, is_online, last_seen, bio, dob, phone FROM users WHERE username = ?",
       )
       .get(authUser.username) as any;
     res.json({
@@ -766,6 +902,7 @@ async function startServer() {
       lastSeen: updated.last_seen,
       bio: updated.bio || "",
       dob: updated.dob || null,
+      phone: updated.phone || null,
     });
   });
 
@@ -1401,6 +1538,7 @@ async function startServer() {
       avatar: user.avatar,
       bio: user.bio || "",
       dob: user.dob || null,
+      phone: user.phone || null,
       role: user.role || "user",
       isOnline: !!user.is_online,
       lastSeen: user.last_seen || null,

@@ -1365,7 +1365,7 @@ const ChatWindow = ({
         <div className="w-64 h-64 bg-gray-200 rounded-full flex items-center justify-center mb-8">
           <MessageSquare size={120} className="text-gray-400" />
         </div>
-        <h2 className="text-3xl font-light text-gray-600 mb-2">GeminiChat Web</h2>
+        <h2 className="text-3xl font-light text-gray-600 mb-2">EaE instant Web</h2>
         <p className="text-gray-500 text-sm max-w-md text-center">
           Envie e receba mensagens sem manter seu telefone online. Use a IA Gemini para conversas
           inteligentes.
@@ -3854,6 +3854,7 @@ const UserProfileModal = ({
 }) => {
   const [bio, setBio] = useState(currentUser?.bio || "");
   const [avatar, setAvatar] = useState(currentUser?.avatar || "");
+  const [phone, setPhone] = useState(currentUser?.phone || "");
   const [isLoading, setIsLoading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -3861,6 +3862,7 @@ const UserProfileModal = ({
     if (isOpen && currentUser) {
       setBio(currentUser.bio || "");
       setAvatar(currentUser.avatar || "");
+      setPhone(currentUser.phone || "");
     }
   }, [isOpen, currentUser]);
 
@@ -3896,6 +3898,7 @@ const UserProfileModal = ({
           username: currentUser.username,
           bio,
           avatar,
+          phone,
         }),
       });
 
@@ -3969,6 +3972,21 @@ const UserProfileModal = ({
               placeholder="Disponível"
             />
           </div>
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1.5">
+              Telefone <span className="font-normal text-gray-400">(opcional)</span>
+            </label>
+            <input
+              type="tel"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              className="w-full border border-gray-200 rounded-xl px-4 py-2 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white"
+              placeholder="(11) 99999-0000"
+            />
+            <p className="text-xs text-gray-400 mt-1">
+              Quem salvar este número nos contatos te encontra por aqui.
+            </p>
+          </div>
           <div className="pt-2">
             <button
               type="submit"
@@ -3998,6 +4016,20 @@ const ContactListModal = ({
 }) => {
   const [users, setUsers] = useState<any[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
+  const [tab, setTab] = useState<"all" | "saved">("all");
+  const [saved, setSaved] = useState<any[]>([]);
+  const [newLabel, setNewLabel] = useState("");
+  const [newUsername, setNewUsername] = useState("");
+  const [newPhone, setNewPhone] = useState("");
+  const [contactError, setContactError] = useState("");
+  const [contactBusy, setContactBusy] = useState(false);
+
+  const loadSaved = () => {
+    apiFetch("/api/contacts")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((d) => setSaved(Array.isArray(d) ? d : []))
+      .catch(() => {});
+  };
 
   useEffect(() => {
     if (isOpen && currentUser) {
@@ -4006,8 +4038,49 @@ const ContactListModal = ({
         .then((data) => {
           setUsers(data.filter((u: any) => u.username !== currentUser.username));
         });
+      loadSaved();
+      setContactError("");
     }
   }, [isOpen, currentUser]);
+
+  const addContact = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newUsername.trim() && !newPhone.trim()) {
+      setContactError("Informe o username ou o telefone");
+      return;
+    }
+    setContactBusy(true);
+    setContactError("");
+    try {
+      const res = await apiFetch("/api/contacts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          label: newLabel,
+          username: newUsername.trim(),
+          phone: newPhone.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setContactError(data.error || "Não foi possível salvar");
+        return;
+      }
+      setNewLabel("");
+      setNewUsername("");
+      setNewPhone("");
+      loadSaved();
+    } catch {
+      setContactError("Falha de conexão");
+    } finally {
+      setContactBusy(false);
+    }
+  };
+
+  const removeContact = async (id: number) => {
+    await apiFetch(`/api/contacts/${id}`, { method: "DELETE" }).catch(() => {});
+    loadSaved();
+  };
 
   const filteredUsers = users.filter((u) =>
     u.username.toLowerCase().includes(searchQuery.toLowerCase()),
@@ -4017,50 +4090,178 @@ const ContactListModal = ({
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-2xl w-full max-w-md overflow-hidden shadow-2xl flex flex-col max-h-[80vh]">
-        <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
-          <h2 className="font-bold text-gray-800">Nova Conversa</h2>
+      <div className="bg-white dark:bg-gray-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl flex flex-col max-h-[85vh]">
+        <div className="p-4 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center bg-gray-50 dark:bg-gray-900">
+          <h2 className="font-bold text-gray-800 dark:text-gray-100">Nova Conversa</h2>
           <button onClick={onClose} className="text-gray-500 hover:text-gray-700">
             <X size={20} />
           </button>
         </div>
-        <div className="p-3 border-b border-gray-100">
-          <div className="relative">
-            <Search size={18} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input
-              type="text"
-              placeholder="Buscar contatos..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-10 pr-4 py-2 bg-gray-100 border-transparent focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 rounded-xl outline-none transition-all text-sm"
-            />
-          </div>
+
+        <div className="flex gap-2 p-3 border-b border-gray-100 dark:border-gray-700">
+          <button
+            onClick={() => setTab("all")}
+            className={cn(
+              "flex-1 text-sm font-medium py-1.5 rounded-lg transition-colors",
+              tab === "all"
+                ? "bg-emerald-600 text-white"
+                : "bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300",
+            )}
+          >
+            Todos
+          </button>
+          <button
+            onClick={() => setTab("saved")}
+            className={cn(
+              "flex-1 text-sm font-medium py-1.5 rounded-lg transition-colors",
+              tab === "saved"
+                ? "bg-emerald-600 text-white"
+                : "bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300",
+            )}
+          >
+            Contatos salvos ({saved.length})
+          </button>
         </div>
-        <div className="flex-1 overflow-y-auto p-2 custom-scrollbar">
-          {filteredUsers.length === 0 ? (
-            <p className="text-sm text-gray-500 text-center py-8">Nenhum contato encontrado</p>
-          ) : (
-            filteredUsers.map((u) => (
-              <div
-                key={u.username}
-                onClick={() => onChatStart(u.username)}
-                className="flex items-center gap-3 p-3 hover:bg-gray-50 rounded-xl cursor-pointer transition-colors"
-              >
-                <div className="w-12 h-12 rounded-full bg-emerald-100 flex items-center justify-center shrink-0 overflow-hidden">
-                  {u.avatar ? (
-                    <img src={u.avatar} className="w-full h-full object-cover" />
-                  ) : (
-                    <User size={24} className="text-emerald-600" />
-                  )}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <h3 className="font-semibold text-gray-800 truncate">{u.username}</h3>
-                  <p className="text-xs text-gray-500 truncate">{u.bio || "Disponível"}</p>
-                </div>
+
+        {tab === "saved" ? (
+          <>
+            <form
+              onSubmit={addContact}
+              className="p-3 border-b border-gray-100 dark:border-gray-700 space-y-2"
+            >
+              <input
+                type="text"
+                value={newLabel}
+                onChange={(e) => setNewLabel(e.target.value)}
+                placeholder="Nome (opcional)"
+                className="w-full border border-gray-200 dark:border-gray-600 rounded-xl px-3 py-2 text-sm bg-gray-50 dark:bg-gray-900 dark:text-gray-100 outline-none focus:border-emerald-500"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={newUsername}
+                  onChange={(e) => setNewUsername(e.target.value)}
+                  placeholder="Username"
+                  className="flex-1 min-w-0 border border-gray-200 dark:border-gray-600 rounded-xl px-3 py-2 text-sm bg-gray-50 dark:bg-gray-900 dark:text-gray-100 outline-none focus:border-emerald-500"
+                />
+                <input
+                  type="tel"
+                  value={newPhone}
+                  onChange={(e) => setNewPhone(e.target.value)}
+                  placeholder="Telefone"
+                  className="flex-1 min-w-0 border border-gray-200 dark:border-gray-600 rounded-xl px-3 py-2 text-sm bg-gray-50 dark:bg-gray-900 dark:text-gray-100 outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="submit"
+                  disabled={contactBusy}
+                  title="Salvar contato"
+                  className="px-3 py-2 rounded-xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Plus size={16} />
+                </button>
               </div>
-            ))
-          )}
-        </div>
+              {contactError && <p className="text-xs text-red-500">{contactError}</p>}
+            </form>
+
+            <div className="flex-1 overflow-y-auto p-2 custom-scrollbar">
+              {saved.length === 0 ? (
+                <p className="text-sm text-gray-500 text-center py-8">
+                  Nenhum contato salvo. Adicione por username ou telefone — quando a conta existir,
+                  aparece "Iniciar conversa" aqui.
+                </p>
+              ) : (
+                saved.map((c) => (
+                  <div
+                    key={c.id}
+                    className="flex items-center gap-3 p-3 hover:bg-gray-50 dark:hover:bg-gray-700 rounded-xl transition-colors"
+                  >
+                    <div className="w-12 h-12 rounded-full bg-emerald-100 dark:bg-emerald-900 flex items-center justify-center shrink-0 overflow-hidden">
+                      {c.avatar ? (
+                        <img src={c.avatar} className="w-full h-full object-cover" />
+                      ) : (
+                        <User size={24} className="text-emerald-600" />
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <h3 className="font-semibold text-sm text-gray-800 dark:text-gray-100 truncate">
+                        {c.label}
+                      </h3>
+                      <p className="text-xs text-gray-500 truncate">
+                        {c.contactUsername ? `@${c.contactUsername}` : `📞 ${c.contactPhone}`}
+                        {c.registered && c.username ? ` · @${c.username}` : ""}
+                      </p>
+                    </div>
+                    {c.registered && c.username ? (
+                      <button
+                        onClick={() => {
+                          onChatStart(c.username);
+                          onClose();
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 shrink-0"
+                      >
+                        Iniciar conversa
+                      </button>
+                    ) : (
+                      <span className="text-[10px] text-gray-400 shrink-0">Não registrado</span>
+                    )}
+                    <button
+                      onClick={() => removeContact(c.id)}
+                      title="Remover contato"
+                      className="p-1.5 rounded-full hover:bg-red-50 text-gray-400 hover:text-red-500 shrink-0"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="p-3 border-b border-gray-100 dark:border-gray-700">
+              <div className="relative">
+                <Search
+                  size={18}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"
+                />
+                <input
+                  type="text"
+                  placeholder="Buscar contatos..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full pl-10 pr-4 py-2 bg-gray-100 dark:bg-gray-700 border-transparent focus:bg-white dark:focus:bg-gray-600 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 rounded-xl outline-none transition-all text-sm dark:text-gray-100"
+                />
+              </div>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2 custom-scrollbar">
+              {filteredUsers.length === 0 ? (
+                <p className="text-sm text-gray-500 text-center py-8">Nenhum contato encontrado</p>
+              ) : (
+                filteredUsers.map((u) => (
+                  <div
+                    key={u.username}
+                    onClick={() => onChatStart(u.username)}
+                    className="flex items-center gap-3 p-3 hover:bg-gray-50 dark:hover:bg-gray-700 rounded-xl cursor-pointer transition-colors"
+                  >
+                    <div className="w-12 h-12 rounded-full bg-emerald-100 flex items-center justify-center shrink-0 overflow-hidden">
+                      {u.avatar ? (
+                        <img src={u.avatar} className="w-full h-full object-cover" />
+                      ) : (
+                        <User size={24} className="text-emerald-600" />
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <h3 className="font-semibold text-gray-800 dark:text-gray-100 truncate">
+                        {u.username}
+                      </h3>
+                      <p className="text-xs text-gray-500 truncate">{u.bio || "Disponível"}</p>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
@@ -4082,6 +4283,7 @@ export default function App() {
   const [isLogin, setIsLogin] = useState(true);
   const [authUsername, setAuthUsername] = useState("");
   const [authPassword, setAuthPassword] = useState("");
+  const [authPhone, setAuthPhone] = useState("");
   const [authError, setAuthError] = useState("");
 
   const [chats, setChats] = useState<Chat[]>([]);
@@ -4101,6 +4303,10 @@ export default function App() {
   const [isContactListOpen, setIsContactListOpen] = useState(false);
   const [isGroupInfoOpen, setIsGroupInfoOpen] = useState(false);
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
+  // Contato salvo que acabou de se registrar — banner "Iniciar conversa".
+  const [contactJoined, setContactJoined] = useState<{ username: string; avatar?: string } | null>(
+    null,
+  );
   const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => loadNotificationPrefs());
   const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
   const [isConnected, setIsConnected] = useState(true);
@@ -4184,6 +4390,8 @@ export default function App() {
         body: JSON.stringify({
           username: authUsername,
           password: authPassword,
+          // Telefone só no cadastro: casa com contatos salvos por número.
+          ...(isLogin ? {} : { phone: authPhone }),
         }),
       });
       const data = await res.json();
@@ -4231,7 +4439,7 @@ export default function App() {
   // Tab badge: shows how many unread messages are waiting.
   const totalUnread = chats.reduce((sum, chat) => sum + (chat.unreadCount || 0), 0);
   useEffect(() => {
-    document.title = totalUnread > 0 ? `(${totalUnread}) ES-Chat Messenger` : "ES-Chat Messenger";
+    document.title = totalUnread > 0 ? `(${totalUnread}) EaE instant` : "EaE instant";
   }, [totalUnread]);
 
   // Native app: clear the notification tray as soon as the user comes back.
@@ -4592,6 +4800,13 @@ export default function App() {
               c.type === "dm" && c.name === userId ? { ...c, isOnline, lastSeen } : c,
             ),
           );
+        } else if (message.type === "contact_registered") {
+          // Alguém cujo contato eu tinha salvo (username ou telefone) acabou de
+          // se registrar: oferece iniciar a conversa na hora.
+          const u = message.payload;
+          if (u?.username && u.username !== currentUser.username) {
+            setContactJoined({ username: u.username, avatar: u.avatar });
+          }
         } else if (message.type === "new_user") {
           const newUser = message.payload;
           if (newUser.username !== currentUser.username) {
@@ -5241,7 +5456,7 @@ export default function App() {
               <MessageSquare size={40} className="text-white" />
             </div>
             <h1 className="text-3xl font-bold text-gray-800 tracking-tight dark:text-gray-100">
-              GeminiChat
+              EaE instant
             </h1>
             <p className="text-gray-500 text-sm mt-2 font-medium dark:text-gray-400">
               Conecte-se com amigos e IA
@@ -5280,6 +5495,23 @@ export default function App() {
                 required
               />
             </div>
+            {!isLogin && (
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
+                  Telefone <span className="font-normal text-gray-400">(opcional)</span>
+                </label>
+                <input
+                  type="tel"
+                  value={authPhone}
+                  onChange={(e) => setAuthPhone(e.target.value)}
+                  className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
+                  placeholder="(11) 99999-0000"
+                />
+                <p className="text-xs text-gray-400 mt-1">
+                  Amigos que salvarem este número nos contatos vão ver você por aqui.
+                </p>
+              </div>
+            )}
             <button
               type="submit"
               className="w-full bg-emerald-500 text-white py-3 rounded-xl font-bold hover:bg-emerald-600 active:scale-[0.98] transition-all shadow-md shadow-emerald-200"
@@ -5293,6 +5525,7 @@ export default function App() {
               onClick={() => {
                 setIsLogin(!isLogin);
                 setAuthError("");
+                setAuthPhone("");
               }}
               className="text-emerald-600 text-sm font-semibold hover:text-emerald-700 transition-colors dark:text-emerald-400 dark:hover:text-emerald-300"
             >
@@ -5700,6 +5933,43 @@ export default function App() {
       {/* Admin Panel (only for role=admin) */}
       {isAdminPanelOpen && currentUser?.role === "admin" && (
         <AdminPanel onClose={() => setIsAdminPanelOpen(false)} />
+      )}
+
+      {/* Contato salvo que acabou de se registrar */}
+      {contactJoined && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 bg-white dark:bg-gray-800 border border-emerald-200 dark:border-emerald-800 shadow-xl rounded-2xl px-4 py-3 flex items-center gap-3 max-w-[92vw]">
+          <div className="w-10 h-10 rounded-full bg-emerald-100 dark:bg-emerald-900 flex items-center justify-center overflow-hidden shrink-0">
+            {contactJoined.avatar ? (
+              <img src={contactJoined.avatar} className="w-full h-full object-cover" />
+            ) : (
+              <User size={20} className="text-emerald-600" />
+            )}
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate">
+              {contactJoined.username} está no EaE instant
+            </p>
+            <p className="text-xs text-gray-500">Salvo nos seus contatos</p>
+          </div>
+          <button
+            onClick={() => {
+              const id = dmChatId(currentUser.username, contactJoined.username);
+              setActiveChatId(id);
+              setIsSidebarOpen(false);
+              setContactJoined(null);
+            }}
+            className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 shrink-0"
+          >
+            Iniciar conversa
+          </button>
+          <button
+            onClick={() => setContactJoined(null)}
+            title="Dispensar"
+            className="p-1 rounded-full text-gray-400 hover:text-gray-600 shrink-0"
+          >
+            <X size={16} />
+          </button>
+        </div>
       )}
     </div>
   );

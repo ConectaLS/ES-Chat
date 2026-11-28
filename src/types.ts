@@ -57,6 +57,7 @@ export type WSMessage =
     }
   | { type: "group_deleted"; payload: { chatId: string } }
   | { type: "new_user"; payload: any }
+  | { type: "contact_registered"; payload: { username: string; avatar?: string } }
   | { type: "auth_error"; payload: { error: string } }
   | { type: "new_group"; payload: any }
   | { type: "new_status"; payload: any }

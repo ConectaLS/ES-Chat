@@ -222,6 +222,31 @@ const main = async () => {
     JSON.stringify(ev && ev.payload),
   );
 
+  // 11. contato salvo por telefone recebe contact_registered no registro
+  memberWs.events.length = 0;
+  const wsPhoneDigits = "118" + Date.now().toString().slice(-8);
+  const savedPhone = await req("/api/contacts", {
+    method: "POST",
+    token: tokens[member],
+    body: { label: "Novato", phone: `55${wsPhoneDigits}` },
+  });
+  check(
+    "member salva contato por telefone (WS)",
+    savedPhone.status === 200,
+    String(savedPhone.status),
+  );
+  const newUserWs = `ws_new_${suffix}`;
+  await req("/api/register", {
+    method: "POST",
+    body: { username: newUserWs, password: "senha-teste-123", phone: wsPhoneDigits },
+  });
+  ev = await waitFor(memberWs.events, "contact_registered");
+  check(
+    "contact_registered entregue a quem salvou o telefone",
+    !!ev && ev.payload.username === newUserWs,
+    JSON.stringify(ev && ev.payload),
+  );
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });
@@ -229,6 +254,30 @@ const main = async () => {
   adminWs.ws.close();
   memberWs.ws.close();
   guestWs.ws.close();
+
+  // Limpa os usuários criados pela suíte: o banco fica só com contas reais.
+  try {
+    const { default: Database } = await import("better-sqlite3");
+    const db = new Database("chat.db");
+    const testUsers = [...users, `ws_new_${suffix}`];
+    const inC = testUsers.map(() => "?").join(",");
+    db.prepare(`DELETE FROM reactions WHERE user_id IN (${inC})`).run(...testUsers);
+    db.prepare(
+      `DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE sender IN (${inC}))`,
+    ).run(...testUsers);
+    db.prepare(
+      `DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE sender IN (${inC}))`,
+    ).run(...testUsers);
+    db.prepare(`DELETE FROM messages WHERE sender IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM message_reads WHERE username IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM chat_members WHERE username IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM contacts WHERE owner IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM users WHERE username IN (${inC})`).run(...testUsers);
+    db.close();
+    console.log(`Limpeza: ${testUsers.length} usuários de teste removidos.`);
+  } catch (err) {
+    console.error("Limpeza de usuários de teste falhou:", err.message);
+  }
 
   console.log(failures === 0 ? "\nTODOS OS TESTES WS PASSARAM" : `\n${failures} FALHA(S)`);
   process.exit(failures === 0 ? 0 : 1);

@@ -247,6 +247,85 @@ const main = async () => {
   });
   check("registro inválido => 400", shortRegister.status === 400, String(shortRegister.status));
 
+  // --- contatos salvos -----------------------------------------------------
+  const addContact = await req("/api/contacts", {
+    method: "POST",
+    token: tokens[admin],
+    body: { label: "Amigo", username: member },
+  });
+  check(
+    "salvar contato por username",
+    addContact.status === 200 && !!addContact.data.id,
+    JSON.stringify(addContact.data),
+  );
+
+  const dupContact = await req("/api/contacts", {
+    method: "POST",
+    token: tokens[admin],
+    body: { username: member },
+  });
+  check("contato duplicado => 400", dupContact.status === 400, String(dupContact.status));
+
+  const emptyContact = await req("/api/contacts", {
+    method: "POST",
+    token: tokens[admin],
+    body: { label: "vazio" },
+  });
+  check(
+    "contato sem username/phone => 400",
+    emptyContact.status === 400,
+    String(emptyContact.status),
+  );
+
+  const listContacts = await req("/api/contacts", { token: tokens[admin] });
+  const matched = (listContacts.data || []).find((c) => c.contactUsername === member);
+  check(
+    "contato registrado casado (registered=true)",
+    listContacts.status === 200 && matched?.registered === true && matched?.username === member,
+    JSON.stringify(matched),
+  );
+
+  // Contato por telefone: registra usuário novo com phone e vê o casamento.
+  // Telefone único por execução para não colidir com resíduos de testes antigos.
+  const phoneDigits = "119" + Date.now().toString().slice(-8);
+  const phoneUser = `g_phone_${suffix}`;
+  const savedByPhone = await req("/api/contacts", {
+    method: "POST",
+    token: tokens[member],
+    body: { label: "Telefone Teste", phone: `55${phoneDigits}` },
+  });
+  check("salvar contato por telefone", savedByPhone.status === 200, String(savedByPhone.status));
+
+  const regWithPhone = await req("/api/register", {
+    method: "POST",
+    body: { username: phoneUser, password: "senha-teste-123", phone: phoneDigits },
+  });
+  check("registro com telefone", regWithPhone.status === 200, JSON.stringify(regWithPhone.data));
+
+  const listAfterReg = await req("/api/contacts", { token: tokens[member] });
+  const phoneMatch = (listAfterReg.data || []).find((c) => c.contactPhone === phoneDigits);
+  check(
+    "contato por telefone casa após registro (55 normalizado)",
+    phoneMatch?.registered === true && phoneMatch?.username === phoneUser,
+    JSON.stringify(phoneMatch),
+  );
+
+  const delContact = await req(`/api/contacts/${addContact.data.id}`, {
+    method: "DELETE",
+    token: tokens[admin],
+  });
+  check("remover contato", delContact.status === 200, String(delContact.status));
+
+  const delForeign = await req(`/api/contacts/${savedByPhone.data.id}`, {
+    method: "DELETE",
+    token: tokens[admin],
+  });
+  check(
+    "não remove contato de outro usuário => 404",
+    delForeign.status === 404,
+    String(delForeign.status),
+  );
+
   // --- mensagens (REST) ----------------------------------------------------
   const msgGroup = await req("/api/groups", {
     method: "POST",
@@ -282,6 +361,31 @@ const main = async () => {
   );
 
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
+
+  // Limpa os usuários criados pela suíte: o banco fica só com contas reais.
+  try {
+    const { default: Database } = await import("better-sqlite3");
+    const db = new Database("chat.db");
+    const testUsers = [...users, phoneUser];
+    const inC = testUsers.map(() => "?").join(",");
+    db.prepare(`DELETE FROM reactions WHERE user_id IN (${inC})`).run(...testUsers);
+    db.prepare(
+      `DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE sender IN (${inC}))`,
+    ).run(...testUsers);
+    db.prepare(
+      `DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE sender IN (${inC}))`,
+    ).run(...testUsers);
+    db.prepare(`DELETE FROM messages WHERE sender IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM message_reads WHERE username IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM chat_members WHERE username IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM contacts WHERE owner IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM users WHERE username IN (${inC})`).run(...testUsers);
+    db.close();
+    console.log(`Limpeza: ${testUsers.length} usuários de teste removidos.`);
+  } catch (err) {
+    console.error("Limpeza de usuários de teste falhou:", err.message);
+  }
+
   process.exit(failures === 0 ? 0 : 1);
 };
 
