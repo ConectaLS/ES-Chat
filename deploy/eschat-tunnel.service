@@ -1,0 +1,19 @@
+[Unit]
+Description=Cloudflare Tunnel - eschat.projetols.site
+Documentation=https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/
+After=network-online.target eschat.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cloudflared tunnel --config /root/.cloudflared/config.yml run eschat
+
+Restart=always
+RestartSec=10
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=eschat-tunnel
+
+[Install]
+WantedBy=multi-user.target

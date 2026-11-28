@@ -20,6 +20,25 @@ Aplicativo de chat em tempo real com interface estilo WhatsApp.
 > porta 80. Para subir atrás dele use:
 > `PORT=80 HOST=127.0.0.1 npm run dev`
 
+## Deploy (systemd)
+
+O servidor e o tunnel do Cloudflare rodam como serviços do sistema, iniciados
+automaticamente no boot:
+
+```bash
+sudo systemctl status eschat eschat-tunnel   # status
+sudo journalctl -u eschat -f                # logs do servidor
+sudo journalctl -u eschat-tunnel -f         # logs do tunnel
+sudo systemctl restart eschat               # reinicia (recompila o frontend)
+```
+
+- `eschat.service` — compila o frontend (`npm run build`) e sobe o `server.ts`
+  em modo produção (`NODE_ENV=production`, porta 80, só IPv4)
+- `eschat-tunnel.service` — `cloudflared tunnel run eschat`, apontando para
+  `http://127.0.0.1:80` (`/root/.cloudflared/config.yml`)
+
+Os units ficam em `/etc/systemd/system/`.
+
 ## Recursos
 - Mensagens com texto, foto, vídeo, áudio e localização
 - Status com imagem, vídeo e texto (expira em 24h)

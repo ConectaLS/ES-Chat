@@ -1,0 +1,30 @@
+[Unit]
+Description=ES-Chat - servidor da aplicacao
+Documentation=https://github.com/ConectaLS/ES-Chat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ls/Desktop/ES-CHAT
+
+# Em producao o server.ts serve o build estatico em dist/.
+Environment=NODE_ENV=production
+Environment=PORT=80
+Environment=HOST=127.0.0.1
+
+# Compila o frontend antes de subir para servir sempre o codigo atual.
+ExecStartPre=/usr/bin/npm run build
+ExecStart=/usr/bin/npm run dev
+
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=eschat
+
+[Install]
+WantedBy=multi-user.target
