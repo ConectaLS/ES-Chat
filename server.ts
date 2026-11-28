@@ -26,6 +26,55 @@ if (!process.env.JWT_SECRET) {
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
+// Extensão derivada do MIME já validado no fileFilter — o nome enviado pelo
+// cliente é tratado apenas como rótulo, nunca decide como o arquivo é servido.
+const MIME_EXTENSIONS: Record<string, string> = {
+  "image/jpeg": ".jpg",
+  "image/png": ".png",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "image/avif": ".avif",
+  "image/heic": ".heic",
+  "image/heif": ".heif",
+  "video/mp4": ".mp4",
+  "video/webm": ".webm",
+  "video/quicktime": ".mov",
+  "audio/webm": ".weba",
+  "audio/mpeg": ".mp3",
+  "audio/mp4": ".m4a",
+  "audio/ogg": ".ogg",
+  "audio/wav": ".wav",
+  "audio/x-wav": ".wav",
+};
+
+// Rate limiting em memória (sem dependência externa). Limita por IP+rota para
+// conter brute-force em login/register e abuso de upload sem afetar testes.
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+const rateLimit = (windowMs: number, max: number, scope: string): express.RequestHandler => {
+  return (req, res, next) => {
+    const key = `${scope}:${req.ip || "unknown"}`;
+    const now = Date.now();
+    let bucket = rateBuckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + windowMs };
+      rateBuckets.set(key, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > max) {
+      res.status(429).json({ error: "Muitas tentativas. Aguarde um pouco e tente novamente." });
+      return;
+    }
+    next();
+  };
+};
+// Remove janelas expiradas para o Map não crescer sem limite.
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.resetAt <= now) rateBuckets.delete(key);
+  }
+}, 60_000).unref();
+
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, uploadDir),
   filename: (_req, file, cb) => {
@@ -34,7 +83,9 @@ const storage = multer.diskStorage({
       .replace(/[^a-zA-Z0-9._-]/g, "_")
       .slice(-80);
     const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    cb(null, `${unique}-${safeName || "file"}`);
+    const ext = MIME_EXTENSIONS[file.mimetype.toLowerCase()] || "";
+    const base = safeName.replace(/\.[A-Za-z0-9]{1,10}$/, "") || "file";
+    cb(null, `${unique}-${base}${ext}`);
   },
 });
 
@@ -161,6 +212,11 @@ addColumn("ALTER TABLE users ADD COLUMN bio TEXT");
 addColumn("ALTER TABLE users ADD COLUMN dob TEXT");
 addColumn("ALTER TABLE chats ADD COLUMN type TEXT DEFAULT 'global'");
 addColumn("ALTER TABLE chat_members ADD COLUMN is_admin INTEGER DEFAULT 0");
+addColumn("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'");
+addColumn("ALTER TABLE users ADD COLUMN banned INTEGER DEFAULT 0");
+
+// A conta dona do projeto é sempre administradora do painel.
+db.prepare("UPDATE users SET role = 'admin' WHERE username = 'admin'").run();
 
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, timestamp);
@@ -389,15 +445,29 @@ const requireAuth: express.RequestHandler = (req, res, next) => {
     const payload = jwt.verify(token, JWT_SECRET) as any;
     const user = db
       .prepare(
-        "SELECT id, username, avatar, bio, is_online, last_seen FROM users WHERE username = ?",
+        "SELECT id, username, avatar, bio, dob, is_online, last_seen, role, banned FROM users WHERE username = ?",
       )
       .get(payload.username) as any;
     if (!user) throw new Error("User not found");
+    if (user.banned) {
+      res.status(401).json({ error: "Conta suspensa" });
+      return;
+    }
     (req as any).user = user;
     next();
   } catch {
     res.status(401).json({ error: "Sessão inválida" });
   }
+};
+
+// Only users with role "admin" can reach the admin panel endpoints.
+const requireAdmin: express.RequestHandler = (req, res, next) => {
+  const user = getAuthUser(req);
+  if (!user || user.role !== "admin") {
+    res.status(403).json({ error: "Acesso restrito a administradores" });
+    return;
+  }
+  next();
 };
 
 // Older versions used "-" as the DM id separator. Because usernames may contain
@@ -498,9 +568,30 @@ try {
 async function startServer() {
   const app = express();
   const server = createServer(app);
-  const wss = new WebSocketServer({ server, path: "/ws" });
+  // 127KB de payload basta para mensagens/JSON; evita frames gigantes em /ws.
+  const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 128 * 1024 });
 
-  app.use(express.json());
+  // Produção roda atrás do túnel do Cloudflare (127.0.0.1): confiar em 1 hop
+  // de X-Forwarded-For para o rate limit ver o IP real do cliente.
+  app.set("trust proxy", 1);
+  app.use(express.json({ limit: "128kb" }));
+  // Teto geral por IP: folgado para uso real e testes, mas segura abuso.
+  app.use("/api", rateLimit(60_000, 600, "api"));
+
+  // Heartbeat: sockets mortos (rede caiu sem "close") são terminados e o
+  // evento "close" dispara a limpeza de presença normalmente.
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      const socket = client as any;
+      if (socket.isAlive === false) {
+        client.terminate();
+        continue;
+      }
+      socket.isAlive = false;
+      client.ping();
+    }
+  }, 30_000);
+  wss.on("close", () => clearInterval(heartbeat));
   app.use(
     "/uploads",
     express.static(uploadDir, {
@@ -541,7 +632,7 @@ async function startServer() {
 
   /* ------------------------------- Auth ---------------------------------- */
 
-  app.post("/api/register", (req, res) => {
+  app.post("/api/register", rateLimit(60_000, 15, "register"), (req, res) => {
     const username = String(req.body?.username || "").trim();
     const password = String(req.body?.password || "");
 
@@ -569,7 +660,7 @@ async function startServer() {
         "INSERT INTO users (id, username, password, avatar, bio) VALUES (?, ?, ?, ?, '')",
       ).run(id, username, hashedPassword, avatar);
 
-      const token = jwt.sign({ id, username, avatar }, JWT_SECRET);
+      const token = jwt.sign({ id, username, avatar }, JWT_SECRET, { expiresIn: "30d" });
       const user = { id, username, avatar, bio: "" };
 
       broadcastAll({ type: "new_user", payload: user });
@@ -581,7 +672,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/login", (req, res) => {
+  app.post("/api/login", rateLimit(60_000, 30, "login"), (req, res) => {
     const username = String(req.body?.username || "").trim();
     const password = String(req.body?.password || "");
     const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username) as any;
@@ -589,10 +680,14 @@ async function startServer() {
     if (!user || !bcrypt.compareSync(password, user.password)) {
       return res.status(401).json({ error: "Usuário ou senha inválidos" });
     }
+    if (user.banned) {
+      return res.status(403).json({ error: "Conta suspensa. Contate o administrador." });
+    }
 
     const token = jwt.sign(
       { id: user.id, username: user.username, avatar: user.avatar },
       JWT_SECRET,
+      { expiresIn: "30d" },
     );
     res.json({
       token,
@@ -602,6 +697,7 @@ async function startServer() {
         avatar: user.avatar,
         bio: user.bio || "",
         dob: user.dob || null,
+        role: user.role || "user",
       },
     });
   });
@@ -862,7 +958,7 @@ async function startServer() {
 
   /* ------------------------------- Uploads -------------------------------- */
 
-  app.post("/api/upload", upload.single("file"), (req, res) => {
+  app.post("/api/upload", rateLimit(60_000, 60, "upload"), upload.single("file"), (req, res) => {
     if (!req.file) return res.status(400).json({ error: "Nenhum arquivo enviado" });
     res.json({ url: `/uploads/${req.file.filename}` });
   });
@@ -1294,9 +1390,183 @@ async function startServer() {
     res.json(mappedMessages);
   });
 
+  /* --------------------------------- Admin -------------------------------- */
+
+  // Quem sou eu (o front usa para descobrir o papel e recarregar o perfil).
+  app.get("/api/me", (req, res) => {
+    const user = getAuthUser(req);
+    res.json({
+      id: user.id,
+      username: user.username,
+      avatar: user.avatar,
+      bio: user.bio || "",
+      dob: user.dob || null,
+      role: user.role || "user",
+      isOnline: !!user.is_online,
+      lastSeen: user.last_seen || null,
+    });
+  });
+
+  app.get("/api/admin/stats", requireAdmin, (_req, res) => {
+    const count = (sql: string) => (db.prepare(sql).get() as any).count as number;
+    let uploadCount = 0;
+    let uploadBytes = 0;
+    try {
+      for (const name of fs.readdirSync(uploadDir)) {
+        const st = fs.statSync(path.join(uploadDir, name));
+        if (st.isFile()) {
+          uploadCount += 1;
+          uploadBytes += st.size;
+        }
+      }
+    } catch {}
+    res.json({
+      users: count("SELECT COUNT(*) count FROM users"),
+      online: count("SELECT COUNT(*) count FROM users WHERE is_online = 1"),
+      banned: count("SELECT COUNT(*) count FROM users WHERE banned = 1"),
+      admins: count("SELECT COUNT(*) count FROM users WHERE role = 'admin'"),
+      groups: count("SELECT COUNT(*) count FROM chats"),
+      messages: count("SELECT COUNT(*) count FROM messages WHERE is_deleted = 0"),
+      deletedMessages: count("SELECT COUNT(*) count FROM messages WHERE is_deleted = 1"),
+      activeStatuses: count("SELECT COUNT(*) count FROM statuses"),
+      uploadCount,
+      uploadBytes,
+    });
+  });
+
+  app.get("/api/admin/users", requireAdmin, (_req, res) => {
+    const rows = db
+      .prepare(
+        `
+        SELECT u.username, u.avatar, u.role, u.banned, u.is_online, u.last_seen, u.bio,
+               (SELECT COUNT(*) FROM messages m
+                 WHERE m.sender = u.username AND m.is_deleted = 0) AS message_count
+        FROM users u
+        ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.username COLLATE NOCASE
+      `,
+      )
+      .all() as any[];
+    res.json(
+      rows.map((u) => ({
+        username: u.username,
+        avatar: u.avatar,
+        role: u.role || "user",
+        banned: !!u.banned,
+        isOnline: !!u.is_online,
+        lastSeen: u.last_seen || null,
+        bio: u.bio || "",
+        messageCount: u.message_count || 0,
+      })),
+    );
+  });
+
+  app.post("/api/admin/users/:username/role", requireAdmin, (req, res) => {
+    const target = String(req.params.username || "");
+    const me = getAuthUser(req).username;
+    const makeAdmin = !!req.body?.admin;
+    const existing = db.prepare("SELECT 1 FROM users WHERE username = ?").get(target);
+    if (!existing) return res.status(404).json({ error: "Usuário não encontrado" });
+    if (target === me && !makeAdmin) {
+      return res
+        .status(400)
+        .json({ error: "Você não pode remover seu próprio acesso administrativo" });
+    }
+    db.prepare("UPDATE users SET role = ? WHERE username = ?").run(
+      makeAdmin ? "admin" : "user",
+      target,
+    );
+    res.json({ success: true, role: makeAdmin ? "admin" : "user" });
+  });
+
+  app.post("/api/admin/users/:username/ban", requireAdmin, (req, res) => {
+    const target = String(req.params.username || "");
+    const me = getAuthUser(req).username;
+    const banned = !!req.body?.banned;
+    const existing = db.prepare("SELECT 1 FROM users WHERE username = ?").get(target);
+    if (!existing) return res.status(404).json({ error: "Usuário não encontrado" });
+    if (target === me) return res.status(400).json({ error: "Você não pode banir a si mesmo" });
+
+    const lastSeen = nowIso();
+    db.prepare("UPDATE users SET banned = ?, is_online = 0, last_seen = ? WHERE username = ?").run(
+      banned ? 1 : 0,
+      lastSeen,
+      target,
+    );
+    // Derruba os sockets ativos: o handler de close reemite a presença offline.
+    for (const [sock, name] of clientMap.entries()) {
+      if (name === target) sock.terminate();
+    }
+    if (banned) {
+      broadcastAll({ type: "user_status", payload: { userId: target, isOnline: false, lastSeen } });
+    }
+    res.json({ success: true, banned });
+  });
+
+  app.post("/api/admin/users/:username/password", requireAdmin, (req, res) => {
+    const target = String(req.params.username || "");
+    const password = String(req.body?.password || "");
+    if (password.length < 4) {
+      return res.status(400).json({ error: "A senha deve ter pelo menos 4 caracteres" });
+    }
+    const existing = db.prepare("SELECT 1 FROM users WHERE username = ?").get(target);
+    if (!existing) return res.status(404).json({ error: "Usuário não encontrado" });
+    db.prepare("UPDATE users SET password = ? WHERE username = ?").run(
+      bcrypt.hashSync(password, 10),
+      target,
+    );
+    res.json({ success: true });
+  });
+
+  app.get("/api/admin/messages", requireAdmin, (_req, res) => {
+    const rows = db
+      .prepare(
+        `
+        SELECT m.id, m.sender, m.chat_id, m.content, m.type, m.media_url, m.timestamp,
+               CASE WHEN m.chat_id LIKE 'dm-%' THEN m.chat_id ELSE COALESCE(c.name, m.chat_id) END AS chat_name
+        FROM messages m
+        LEFT JOIN chats c ON c.id = m.chat_id
+        WHERE m.is_deleted = 0
+        ORDER BY m.id DESC
+        LIMIT 50
+      `,
+      )
+      .all() as any[];
+    res.json(
+      rows.map((m) => ({
+        id: m.id,
+        sender: m.sender,
+        chatId: m.chat_id,
+        chatName: m.chat_name,
+        content: m.content,
+        type: m.type,
+        mediaUrl: m.media_url,
+        timestamp: m.timestamp,
+      })),
+    );
+  });
+
+  app.delete("/api/admin/messages/:id", requireAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const msg = db.prepare("SELECT id, chat_id FROM messages WHERE id = ?").get(id) as any;
+    if (!msg) return res.status(404).json({ error: "Mensagem não encontrada" });
+    db.prepare("UPDATE messages SET is_deleted = 1, content = '' WHERE id = ?").run(id);
+    db.prepare("DELETE FROM reactions WHERE message_id = ?").run(id);
+    sendToUsers(getChatParticipants(msg.chat_id), {
+      type: "delete_message",
+      payload: { messageId: id, chatId: msg.chat_id },
+    });
+    res.json({ success: true });
+  });
+
   /* ------------------------------ WebSocket ------------------------------- */
 
   wss.on("connection", (ws) => {
+    // Marca vivo no handshake; o heartbeat global cai o socket se o ping não
+    // for respondido (rede morta sem fechamento limpo).
+    (ws as any).isAlive = true;
+    ws.on("pong", () => {
+      (ws as any).isAlive = true;
+    });
     ws.on("error", (err) => {
       console.error("WebSocket error:", err);
     });
@@ -1317,8 +1587,15 @@ async function startServer() {
             return;
           }
 
-          if (!username || !db.prepare("SELECT 1 FROM users WHERE username = ?").get(username)) {
+          const account = db
+            .prepare("SELECT banned FROM users WHERE username = ?")
+            .get(username) as any;
+          if (!username || !account) {
             ws.send(JSON.stringify({ type: "auth_error", payload: { error: "Sessão inválida" } }));
+            return;
+          }
+          if (account.banned) {
+            ws.send(JSON.stringify({ type: "auth_error", payload: { error: "Conta suspensa" } }));
             return;
           }
 
@@ -1373,6 +1650,15 @@ async function startServer() {
           if (type === "text" && !content.trim()) return;
           if (type === "location" && !content.trim() && !mediaUrl) return;
           if (type !== "text" && type !== "location" && !mediaUrl) return;
+          // Localização vira <a href> no cliente: aceitar apenas http(s) para
+          // bloquear javascript:/data: e outros esquemas perigosos.
+          if (
+            type === "location" &&
+            content.trim() &&
+            !/^https?:\/\/[^\s<>"']+$/i.test(content.trim())
+          ) {
+            return;
+          }
 
           let replyToId: number | null = null;
           if (payload.replyToId) {
@@ -1591,10 +1877,15 @@ async function startServer() {
               "INSERT INTO chat_hidden (chat_id, username, hidden_at) VALUES (?, ?, ?) ON CONFLICT(chat_id, username) DO UPDATE SET hidden_at = excluded.hidden_at",
             ).run(chatId, sender, nowIso());
           } else {
+            // "Apagar conversa" num grupo = sair dele. Snapshot antes da mutação
+            // para quem acabou de sair também receber a atualização (padrão do
+            // projeto) e garantir que sempre sobe um administrador.
+            const previous = getChatParticipants(chatId);
             db.prepare("DELETE FROM chat_members WHERE chat_id = ? AND username = ?").run(
               chatId,
               sender,
             );
+            ensureGroupAdmin(chatId);
             const remaining = db
               .prepare("SELECT COUNT(*) as count FROM chat_members WHERE chat_id = ?")
               .get(chatId) as any;
@@ -1606,6 +1897,17 @@ async function startServer() {
               db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
               db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
               db.prepare("DELETE FROM chats WHERE id = ?").run(chatId);
+              sendToUsers(previous, { type: "group_deleted", payload: { chatId } });
+            } else {
+              const members = groupMembers(chatId);
+              notifyGroup(
+                chatId,
+                {
+                  type: "group_updated",
+                  payload: { chatId, members, memberCount: members.length },
+                },
+                previous,
+              );
             }
           }
 
@@ -1671,7 +1973,11 @@ async function startServer() {
       return res.status(400).json({ error: message });
     }
     console.error("Request error:", err);
-    res.status(400).json({ error: err.message || "Erro na requisição" });
+    // Nunca expor err.message ao cliente: pode vazar detalhes internos
+    // (SyntaxError do body parser, stack de bibliotecas etc.).
+    const publicMessage =
+      err.message === "Tipo de arquivo não permitido" ? err.message : "Erro na requisição";
+    res.status(400).json({ error: publicMessage });
   });
 
   /* ------------------------------- Frontend -------------------------------- */
@@ -1727,6 +2033,7 @@ async function startServer() {
 
   const shutdown = () => {
     console.log("Shutting down...");
+    clearInterval(heartbeat);
     wss.close();
     server.close(() => {
       try {
