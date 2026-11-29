@@ -317,6 +317,16 @@ db.exec(`
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
   CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log (created_at DESC);
+  -- Fase 12: saída de emergência quando o autenticador se perde. Guardamos
+  -- apenas o hash HMAC do código; a lista só sai do servidor uma vez.
+  CREATE TABLE IF NOT EXISTS recovery_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    used_at DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_recovery_username ON recovery_codes (username);
 `);
 addColumn("ALTER TABLE users ADD COLUMN totp_secret TEXT");
 addColumn("ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0");
@@ -463,6 +473,68 @@ const timingSafeEqualStr = (a: string, b: string): boolean => {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+};
+
+/* ------------------- Fase 12: códigos de recuperação ---------------------- */
+// Quem perde o celular fica fora da própria conta: estes códigos de uso único
+// são o plano B do login com 2FA. Guardados como HMAC-SHA256 com o segredo da
+// app (nunca em claro) e comparados em tempo constante.
+
+const RECOVERY_COUNT = 10;
+// Alfabeto sem caracteres ambíguos (I/L/O/0/1) para não virar confusão na hora
+// de digitar um código anotado em papel.
+const RECOVERY_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+const normalizeRecovery = (code: string): string =>
+  String(code || "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+
+const hashRecovery = (username: string, code: string): string =>
+  createHmac("sha256", JWT_SECRET)
+    .update(`${username.toLowerCase()}:${normalizeRecovery(code)}`)
+    .digest("hex");
+
+const newRecoveryCode = (): string => {
+  let out = "";
+  for (let i = 0; i < 8; i++) {
+    out += RECOVERY_ALPHABET[randomBytes(1)[0] % RECOVERY_ALPHABET.length];
+  }
+  return `${out.slice(0, 4)}-${out.slice(4)}`;
+};
+
+// Troca os códigos do usuário por um lote novo e devolve a lista (única vez).
+const generateRecoveryCodes = (username: string): string[] => {
+  db.prepare("DELETE FROM recovery_codes WHERE username = ?").run(username);
+  const insert = db.prepare("INSERT INTO recovery_codes (username, code_hash) VALUES (?, ?)");
+  const codes: string[] = [];
+  while (codes.length < RECOVERY_COUNT) {
+    const code = newRecoveryCode();
+    insert.run(username, hashRecovery(username, code));
+    codes.push(code);
+  }
+  return codes;
+};
+
+const countRecoveryCodes = (username: string): number => {
+  const row = db
+    .prepare("SELECT COUNT(*) AS n FROM recovery_codes WHERE username = ? AND used_at IS NULL")
+    .get(username) as any;
+  return Number(row?.n || 0);
+};
+
+// Marca um código como usado; devolve false se não existir ou já foi gasto.
+const consumeRecovery = (username: string, input: string): boolean => {
+  const clean = normalizeRecovery(input);
+  if (clean.length < 8) return false;
+  const row = db
+    .prepare(
+      "SELECT id FROM recovery_codes WHERE username = ? AND code_hash = ? AND used_at IS NULL",
+    )
+    .get(username, hashRecovery(username, clean)) as any;
+  if (!row) return false;
+  db.prepare("UPDATE recovery_codes SET used_at = ? WHERE id = ?").run(nowIso(), row.id);
+  return true;
 };
 
 // A conta dona do projeto é sempre administradora do painel.
@@ -1175,18 +1247,26 @@ async function startServer() {
     if (user.banned) {
       return res.status(403).json({ error: "Conta suspensa. Contate o administrador." });
     }
-    if (!totpVerify(user.totp_secret, code)) {
+    // 2FA ativo: primeiro tenta o código do autenticador; se falhar, aceita um
+    // código de recuperação (uso único) — é o plano B de quem perdeu o aparelho.
+    const validTotp = totpVerify(user.totp_secret, code);
+    const usedRecovery = validTotp ? false : consumeRecovery(user.username, code);
+    if (!validTotp && !usedRecovery) {
       audit(user.username, "login_2fa_failed", { ip: clientIp(req) });
       return res.status(401).json({ error: "Código inválido" });
+    }
+    if (usedRecovery) {
+      audit(user.username, "login_recovery_used", { ip: clientIp(req) });
     }
     const sid = createSession(user.username, req);
     const sessionToken = signToken(
       { id: user.id, username: user.username, avatar: user.avatar },
       sid,
     );
-    audit(user.username, "login", { detail: "2fa", ip: clientIp(req) });
+    audit(user.username, "login", { detail: usedRecovery ? "recovery" : "2fa", ip: clientIp(req) });
     res.json({
       token: sessionToken,
+      recoveryCodesRemaining: countRecoveryCodes(user.username),
       user: {
         id: user.id,
         username: user.username,
@@ -1308,8 +1388,35 @@ async function startServer() {
       return res.status(401).json({ error: "Código inválido" });
     }
     db.prepare("UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE username = ?").run(me);
+    // Sem 2FA não há mais para onde "recuperar": apaga o lote também.
+    db.prepare("DELETE FROM recovery_codes WHERE username = ?").run(me);
     audit(me, "2fa_disable", { ip: clientIp(req) });
     res.json({ success: true });
+  });
+
+  // Códigos de recuperação: a contagem é pública para o dono, a lista só
+  // aparece uma vez (na geração) e regerar exige um código válido do app.
+  app.get("/api/2fa/recovery-codes", (req, res) => {
+    const me = getAuthUser(req).username;
+    const user = db.prepare("SELECT totp_enabled FROM users WHERE username = ?").get(me) as any;
+    if (!user?.totp_enabled) return res.status(409).json({ error: "O 2FA não está ativo" });
+    res.json({ remaining: countRecoveryCodes(me) });
+  });
+
+  app.post("/api/2fa/recovery-codes", rateLimit(60_000, 10, "recovery-gen"), (req, res) => {
+    const me = getAuthUser(req).username;
+    const code = String(req.body?.code || "");
+    const user = db
+      .prepare("SELECT totp_secret, totp_enabled FROM users WHERE username = ?")
+      .get(me) as any;
+    if (!user?.totp_enabled) return res.status(409).json({ error: "O 2FA não está ativo" });
+    if (!totpVerify(user.totp_secret || "", code)) {
+      audit(me, "2fa_recovery_generate_failed", { ip: clientIp(req) });
+      return res.status(401).json({ error: "Código do autenticador inválido" });
+    }
+    const codes = generateRecoveryCodes(me);
+    audit(me, "2fa_recovery_generate", { target: String(codes.length), ip: clientIp(req) });
+    res.json({ codes, remaining: codes.length });
   });
 
   /* ------------------------------- Users --------------------------------- */
@@ -2695,6 +2802,7 @@ async function startServer() {
       hideLastSeen: !!user.hide_last_seen,
       hideOnline: !!user.hide_online,
       twoFactorEnabled: !!user.totp_enabled,
+      recoveryCodesRemaining: user.totp_enabled ? countRecoveryCodes(user.username) : 0,
     });
   });
 

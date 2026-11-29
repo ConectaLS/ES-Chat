@@ -871,11 +871,14 @@ const AdminPanel = ({ onClose }: { onClose: () => void }) => {
       login_blocked_banned: "Login bloqueado (banido)",
       login_2fa_pending: "Login aguardando 2FA",
       login_2fa_failed: "Código 2FA incorreto",
+      login_recovery_used: "Login com código de recuperação",
       "2fa_setup": "2FA: segredo gerado",
       "2fa_enable": "2FA ativado",
       "2fa_confirm_failed": "2FA: código de ativação inválido",
       "2fa_disable": "2FA desativado",
       "2fa_disable_failed": "2FA: código de desativação inválido",
+      "2fa_recovery_generate": "Códigos de recuperação gerados",
+      "2fa_recovery_generate_failed": "2FA: código inválido ao gerar códigos",
       session_revoke: "Sessão encerrada",
       logout: "Sessão finalizada",
       password_change: "Senha alterada",
@@ -6033,6 +6036,10 @@ const UserProfileModal = ({
   const [tfaBusy, setTfaBusy] = useState(false);
   const [tfaMsg, setTfaMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [sessBusy, setSessBusy] = useState(false);
+  // Códigos de recuperação: `tfaCodes` só existe depois de gerados (a lista
+  // sai do servidor uma única vez); `tfaCodesLeft` é o saldo atual.
+  const [tfaCodes, setTfaCodes] = useState<string[]>([]);
+  const [tfaCodesLeft, setTfaCodesLeft] = useState(0);
 
   const loadSessions = () => {
     apiFetch("/api/sessions")
@@ -6081,23 +6088,41 @@ const UserProfileModal = ({
     setTfaCode("");
     setTfaSecret("");
     setTfaOtpauth("");
+    if (!enabled) {
+      setTfaCodes([]);
+      setTfaCodesLeft(0);
+    }
     if (currentUser) onUpdate({ ...currentUser, twoFactorEnabled: enabled });
   };
 
   const confirm2FA = async () => {
     if (tfaCode.length !== 6 || tfaBusy) return;
+    const code = tfaCode;
     setTfaBusy(true);
     setTfaMsg(null);
     try {
       const res = await apiFetch("/api/2fa/confirm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: tfaCode }),
+        body: JSON.stringify({ code }),
       });
       const data = await res.json().catch(() => ({}) as any);
       if (!res.ok) throw new Error(data.error || "Código inválido");
       syncTwoFA(true);
       setTfaMsg({ ok: true, text: "Verificação em duas etapas ativada." });
+      // O mesmo código ainda está dentro da janela do TOTP: aproveita para
+      // emitir na hora a lista de códigos de recuperação (senão o usuário
+      // ativa o 2FA sem plano B e pode se trancar fora).
+      try {
+        const gen = await postRecoveryCodes(code);
+        setTfaCodes(gen.codes || []);
+        setTfaCodesLeft(Number(gen.remaining) || 0);
+      } catch {
+        setTfaMsg({
+          ok: true,
+          text: "2FA ativada, mas os códigos de recuperação não puderam ser gerados. Use o botão abaixo.",
+        });
+      }
     } catch (err: any) {
       setTfaMsg({ ok: false, text: err?.message || "Falha de conexão" });
     } finally {
@@ -6133,6 +6158,71 @@ const UserProfileModal = ({
     } catch {
       setTfaMsg({ ok: false, text: "Não foi possível copiar. Selecione a chave e copie." });
     }
+  };
+
+  // --- Fase 12: códigos de recuperação (plano B do 2FA) --------------------
+  const postRecoveryCodes = async (code: string) => {
+    const res = await apiFetch("/api/2fa/recovery-codes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    const data = await res.json().catch(() => ({}) as any);
+    if (!res.ok) throw new Error(data.error || "Falha ao gerar os códigos");
+    return data as { codes: string[]; remaining: number };
+  };
+
+  const loadRecoveryCount = () => {
+    apiFetch("/api/2fa/recovery-codes")
+      .then((r) => (r.ok ? r.json() : { remaining: 0 }))
+      .then((d) => setTfaCodesLeft(Number(d?.remaining) || 0))
+      .catch(() => {});
+  };
+
+  // Regenera o lote: apaga os antigos no servidor e mostra a lista nova.
+  const generateRecovery = async () => {
+    if (tfaCode.length !== 6 || tfaBusy) return;
+    if (
+      tfaCodesLeft > 0 &&
+      !window.confirm("Gerar uma lista nova invalida os códigos atuais. Continuar?")
+    )
+      return;
+    setTfaBusy(true);
+    setTfaMsg(null);
+    try {
+      const data = await postRecoveryCodes(tfaCode);
+      setTfaCodes(data.codes || []);
+      setTfaCodesLeft(Number(data.remaining) || 0);
+      setTfaMsg({ ok: true, text: "Códigos gerados. Guarde-os antes de fechar." });
+    } catch (err: any) {
+      setTfaMsg({ ok: false, text: err?.message || "Código do autenticador inválido" });
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const recoveryText = () => tfaCodes.join("\n");
+
+  const copyRecovery = async () => {
+    try {
+      await navigator.clipboard.writeText(recoveryText());
+      setTfaMsg({ ok: true, text: "Códigos copiados para a área de transferência." });
+    } catch {
+      setTfaMsg({ ok: false, text: "Não foi possível copiar. Selecione e copie manualmente." });
+    }
+  };
+
+  const downloadRecovery = () => {
+    const blob = new Blob(
+      [`Códigos de recuperação ES-Chat — ${currentUser?.username || ""}\n\n${recoveryText()}\n`],
+      { type: "text/plain;charset=utf-8" },
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `eschat-codigos-recuperacao-${currentUser?.username || "conta"}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   // --- Fase 11: centro de permissões (navegador) ----------------------------
@@ -6231,7 +6321,9 @@ const UserProfileModal = ({
     setTfaSecret("");
     setTfaOtpauth("");
     setTfaMsg(null);
+    setTfaCodes([]);
     loadSessions();
+    loadRecoveryCount();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
@@ -6751,6 +6843,77 @@ const UserProfileModal = ({
                   >
                     {tfaBusy ? "…" : "Desativar"}
                   </button>
+                </div>
+              )}
+
+              {/* Fase 12: códigos de recuperação (plano B do 2FA) */}
+              {twoFA && (
+                <div className="space-y-2">
+                  {tfaCodes.length > 0 ? (
+                    <div className="space-y-2 rounded-lg bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-900 p-3">
+                      <p className="text-xs font-semibold text-amber-800 dark:text-amber-300">
+                        Anote estes códigos: cada um serve uma vez no login e é a única forma de
+                        entrar se você perder o celular.
+                      </p>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {tfaCodes.map((c) => (
+                          <code
+                            key={c}
+                            className="font-mono text-xs tracking-wider text-gray-800 dark:text-gray-100 bg-white dark:bg-gray-900 border border-amber-200 dark:border-amber-900 rounded px-2 py-1 text-center"
+                          >
+                            {c}
+                          </code>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void copyRecovery()}
+                          className="flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:underline"
+                        >
+                          <Copy size={13} /> Copiar todos
+                        </button>
+                        <button
+                          type="button"
+                          onClick={downloadRecovery}
+                          className="flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:underline"
+                        >
+                          <Download size={13} /> Baixar .txt
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTfaCodes([])}
+                          className="text-xs font-semibold text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                        >
+                          Já guardei
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-700 px-3 py-2">
+                      <p className="text-xs text-gray-500 dark:text-gray-400">
+                        <KeyRound size={12} className="inline -mt-0.5 mr-1" />
+                        Códigos de recuperação:{" "}
+                        <span
+                          className={cn(
+                            "font-semibold",
+                            tfaCodesLeft > 0 ? "text-emerald-600" : "text-red-500",
+                          )}
+                        >
+                          {tfaCodesLeft > 0 ? `${tfaCodesLeft} disponíveis` : "nenhum"}
+                        </span>
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void generateRecovery()}
+                        disabled={tfaBusy || tfaCode.length !== 6}
+                        title="Gera uma lista nova a partir do código do autenticador"
+                        className="text-xs font-semibold text-emerald-600 hover:underline disabled:opacity-50 disabled:no-underline shrink-0"
+                      >
+                        {tfaBusy ? "Gerando…" : tfaCodesLeft > 0 ? "Gerar novos" : "Gerar códigos"}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -9232,18 +9395,25 @@ export default function App() {
                 </label>
                 <input
                   type="text"
-                  inputMode="numeric"
                   autoComplete="one-time-code"
-                  maxLength={6}
+                  maxLength={9}
                   value={authCode}
-                  onChange={(e) => setAuthCode(e.target.value.replace(/\D/g, ""))}
+                  onChange={(e) =>
+                    setAuthCode(
+                      e.target.value
+                        .toUpperCase()
+                        .replace(/[^A-Z0-9-]/g, "")
+                        .slice(0, 9),
+                    )
+                  }
                   className="w-full border border-gray-200 rounded-xl px-4 py-3 text-center tracking-[0.4em] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100"
                   placeholder="000000"
                   required
                   autoFocus
                 />
                 <p className="text-xs text-gray-400 mt-1">
-                  Abra o app autenticador e digite o código de 6 dígitos.
+                  Digite o código de 6 dígitos do app autenticador — ou um código de recuperação (8
+                  caracteres) se você perdeu o celular.
                 </p>
               </div>
             )}

@@ -1226,6 +1226,142 @@ const main = async () => {
     check("F10: segurança (sessões/2FA)", false, err.message);
   }
 
+  /* ---------------- Fase 12: códigos de recuperação do 2FA ---------------- */
+  try {
+    // O bloco F10 fecha o escopo dos helpers TOTP: redeclara o mínimo aqui.
+    const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const b32decode = (s) => {
+      const clean = String(s)
+        .toUpperCase()
+        .replace(/[^A-Z2-7]/g, "");
+      let bits = 0;
+      let value = 0;
+      const out = [];
+      for (const ch of clean) {
+        value = (value << 5) | B32.indexOf(ch);
+        bits += 5;
+        if (bits >= 8) {
+          out.push((value >>> (bits - 8)) & 255);
+          bits -= 8;
+        }
+      }
+      return Buffer.from(out);
+    };
+    const totpKey = (key, counter) => {
+      const buf = Buffer.alloc(8);
+      buf.writeBigUInt64BE(BigInt(counter));
+      const hmac = createHmac("sha1", key).update(buf).digest();
+      const off = hmac[hmac.length - 1] & 0x0f;
+      const bin =
+        ((hmac[off] & 0x7f) << 24) | (hmac[off + 1] << 16) | (hmac[off + 2] << 8) | hmac[off + 3];
+      return String(bin % 1000000).padStart(6, "0");
+    };
+    const slot = () => Math.floor(Date.now() / 30000);
+    const goodCode = (secret) => totpKey(b32decode(secret), slot());
+    const badCode = () => totpKey(Buffer.alloc(20, 7), slot());
+
+    // O F10 terminou com logout: o token antigo do convidado já foi revogado.
+    const fresh = await req("/api/login", {
+      method: "POST",
+      body: { username: guest, password: "senha-teste-123" },
+    });
+    const guestToken = fresh.data?.token;
+    if (!guestToken) throw new Error(`novo login falhou: ${JSON.stringify(fresh.data)}`);
+
+    const setup = await req("/api/2fa/setup", { method: "POST", token: guestToken });
+    const secret = setup.data?.secret;
+    if (!secret) throw new Error(`sem segredo TOTP: ${JSON.stringify(setup.data)}`);
+    const confirm = await req("/api/2fa/confirm", {
+      method: "POST",
+      token: guestToken,
+      body: { code: goodCode(secret) },
+    });
+    if (confirm.status !== 200) throw new Error(`2FA não reativou: ${confirm.status}`);
+
+    const genBad = await req("/api/2fa/recovery-codes", {
+      method: "POST",
+      token: guestToken,
+      body: { code: badCode() },
+    });
+    check(
+      "F12: gerar códigos exige código válido do app => 401",
+      genBad.status === 401,
+      String(genBad.status),
+    );
+
+    const gen = await req("/api/2fa/recovery-codes", {
+      method: "POST",
+      token: guestToken,
+      body: { code: goodCode(secret) },
+    });
+    const codes = gen.data?.codes;
+    check(
+      "F12: gera 10 códigos no formato XXXX-XXXX",
+      gen.status === 200 &&
+        Array.isArray(codes) &&
+        codes.length === 10 &&
+        codes.every((c) => /^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(c)),
+      JSON.stringify({ status: gen.status, n: codes?.length, first: codes?.[0] }),
+    );
+    if (!Array.isArray(codes) || codes.length < 1) throw new Error("sem códigos gerados");
+
+    const list = await req("/api/2fa/recovery-codes", { token: guestToken });
+    check(
+      "F12: contagem devolve 10 restantes",
+      list.status === 200 && list.data?.remaining === 10,
+      JSON.stringify(list.data || list.status),
+    );
+
+    const rel = await req("/api/login", {
+      method: "POST",
+      body: { username: guest, password: "senha-teste-123" },
+    });
+    const step = await req("/api/2fa/login", {
+      method: "POST",
+      body: { token: rel.data?.twoFactorToken, code: codes[0] },
+    });
+    check(
+      "F12: código de recupência libera o login",
+      step.status === 200 && !!step.data?.token,
+      JSON.stringify({ status: step.status, error: step.data?.error }),
+    );
+
+    const rel2 = await req("/api/login", {
+      method: "POST",
+      body: { username: guest, password: "senha-teste-123" },
+    });
+    const reuse = await req("/api/2fa/login", {
+      method: "POST",
+      body: { token: rel2.data?.twoFactorToken, code: codes[0] },
+    });
+    check(
+      "F12: código de recupência já usado => 401",
+      reuse.status === 401,
+      JSON.stringify({ status: reuse.status, error: reuse.data?.error }),
+    );
+
+    const list2 = await req("/api/2fa/recovery-codes", { token: guestToken });
+    check(
+      "F12: saldo cai para 9 após o uso",
+      list2.status === 200 && list2.data?.remaining === 9,
+      JSON.stringify(list2.data || list2.status),
+    );
+
+    const dis = await req("/api/2fa/disable", {
+      method: "POST",
+      token: guestToken,
+      body: { code: goodCode(secret) },
+    });
+    const list3 = await req("/api/2fa/recovery-codes", { token: guestToken });
+    check(
+      "F12: desativar o 2FA apaga os códigos (409)",
+      dis.status === 200 && list3.status === 409,
+      JSON.stringify({ dis: dis.status, list: list3.status }),
+    );
+  } catch (err) {
+    check("F12: códigos de recuperação", false, err.message);
+  }
+
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
 
   // Limpa os usuários criados pela suíte: o banco fica só com contas reais.
@@ -1250,9 +1386,10 @@ const main = async () => {
     db.prepare(`DELETE FROM message_reads WHERE username IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM chat_members WHERE username IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM contacts WHERE owner IN (${inC})`).run(...testUsers);
-    // Fase 10: rastros de sessão/auditoria criados pela suíte.
+    // Fase 10/12: rastros de sessão/auditoria/códigos criados pela suíte.
     db.prepare(`DELETE FROM sessions WHERE username IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM audit_log WHERE actor IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM recovery_codes WHERE username IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM users WHERE username IN (${inC})`).run(...testUsers);
     db.close();
     console.log(`Limpeza: ${testUsers.length} usuários de teste removidos.`);
