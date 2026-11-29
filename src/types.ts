@@ -4,13 +4,19 @@ export interface Message {
   content: string;
   timestamp: string;
   chatId: string;
-  type?: "text" | "image" | "audio" | "location" | "video";
+  type?: "text" | "image" | "audio" | "location" | "video" | "poll";
   mediaUrl?: string;
   status?: "sent" | "delivered" | "read";
   readTimestamp?: string;
   isDeleted?: boolean;
   editedAt?: string;
   pinned?: boolean;
+  /** Mensagem efêmera: apagada pelo servidor quando este instante passa. */
+  expiresAt?: string;
+  /** Enquete: total de votos por opção (índice em `choice`). */
+  votes?: { choice: number; count: number }[];
+  /** Enquete: opção escolhida pelo usuário atual. */
+  myVote?: number;
   /** Autor original quando a mensagem foi encaminhada. */
   forwardedFrom?: string;
   error?: string;
@@ -19,7 +25,7 @@ export interface Message {
     id: number;
     sender: string;
     content: string;
-    type?: "text" | "image" | "audio" | "location" | "video";
+    type?: "text" | "image" | "audio" | "location" | "video" | "poll";
   };
 }
 
@@ -60,7 +66,10 @@ export type WSMessage =
   | { type: "messages_read"; payload: { chatId: string; userId: string; readTimestamp?: string } }
   | { type: "user_online"; payload: { userId: string } }
   | { type: "user_status"; payload: { userId: string; isOnline: boolean; lastSeen?: string } }
-  | { type: "delete_message"; payload: { messageId: number; chatId: string } }
+  | {
+      type: "delete_message";
+      payload: { messageId: number; chatId: string; lastMessage?: string };
+    }
   | {
       type: "edit_message";
       payload: { messageId: number; chatId: string; content: string };
@@ -104,6 +113,16 @@ export type WSMessage =
     }
   | { type: "clear_chat"; payload: { chatId: string } }
   | { type: "delete_chat"; payload: { chatId: string } }
+  | {
+      type: "poll_updated";
+      payload: {
+        messageId: number;
+        chatId: string;
+        votes: { choice: number; count: number }[];
+        votedBy: string;
+        choice: number;
+      };
+    }
   | { type: "start_call"; payload: any }
   | { type: "accept_call"; payload: any }
   | { type: "ice_candidate"; payload: any }

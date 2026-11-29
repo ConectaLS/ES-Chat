@@ -256,6 +256,27 @@ addColumn("ALTER TABLE users ADD COLUMN hide_online INTEGER DEFAULT 0");
 addColumn("ALTER TABLE chats ADD COLUMN about TEXT");
 addColumn("ALTER TABLE chats ADD COLUMN invite_code TEXT");
 addColumn("ALTER TABLE chats ADD COLUMN admins_only_send INTEGER DEFAULT 0");
+// Fase 6: mensagens efémeras (TTL) e enquetes.
+addColumn("ALTER TABLE messages ADD COLUMN expires_at DATETIME");
+db.exec(`
+  CREATE TABLE IF NOT EXISTS poll_votes (
+    message_id INTEGER,
+    username TEXT,
+    choice INTEGER,
+    PRIMARY KEY (message_id, username)
+  );
+  CREATE TABLE IF NOT EXISTS quick_replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT,
+    shortcut TEXT,
+    text TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+  -- Atalho único por usuário: sem isso o INSERT nunca conflita e o 409 do
+  -- endpoint de criação nunca é disparado (duplicatas passavam silenciosas).
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_quick_replies_user_shortcut
+    ON quick_replies (username, shortcut);
+`);
 
 // Código de convite único por grupo (link de entrada via /?join=<code>).
 const randomInvite = () => randomBytes(8).toString("hex");
@@ -302,9 +323,25 @@ try {
 db.exec("UPDATE users SET is_online = 0");
 
 // Remove legacy seeded chats and their history for all users.
-db.prepare("DELETE FROM messages WHERE chat_id IN ('global','gemini')").run();
-db.prepare("DELETE FROM chat_members WHERE chat_id IN ('global','gemini')").run();
-db.prepare("DELETE FROM chats WHERE id IN ('global','gemini')").run();
+// 'gemini' (chat IA) NÃO é apagado mais: vira um chat persistente (Fase 6).
+db.prepare("DELETE FROM messages WHERE chat_id = 'global'").run();
+db.prepare("DELETE FROM chat_members WHERE chat_id = 'global'").run();
+db.prepare("DELETE FROM chats WHERE id = 'global'").run();
+
+// Chat IA: existe para todos e todo usuário é membro (histórico compartilhado,
+// como o design original). Recriado no boot e no register.
+const AI_CHAT_ID = "gemini";
+const ensureAiChat = () => {
+  db.prepare(
+    `INSERT OR IGNORE INTO chats (id, name, avatar, type, last_message, last_timestamp)
+     VALUES ('gemini', 'Gemini IA', ?, 'group', 'Converse com a IA', ?)`,
+  ).run("https://picsum.photos/seed/gemini-ai/100/100", nowIso());
+  const insertMember = db.prepare(
+    "INSERT OR IGNORE INTO chat_members (chat_id, username) VALUES (?, ?)",
+  );
+  for (const name of allUsernames()) insertMember.run(AI_CHAT_ID, name);
+};
+ensureAiChat();
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                    */
@@ -352,8 +389,11 @@ function isChatParticipant(chatId: string, username: string): boolean {
 }
 
 function isGroup(chatId: string): boolean {
+  // O chat da IA mora na tabela `chats` (é "grupo" no banco), mas é exposto
+  // como DM: os endpoints de gestão de grupo não podem mexer nele.
   return (
     !!chatId &&
+    chatId !== AI_CHAT_ID &&
     !chatId.startsWith("dm-") &&
     !!db.prepare("SELECT 1 FROM chats WHERE id = ?").get(chatId)
   );
@@ -434,6 +474,12 @@ function messagePreview(msg: any): string {
       return "🎵 Áudio";
     case "location":
       return "📍 Localização";
+    case "poll":
+      try {
+        return `📊 ${JSON.parse(msg.content).q || "Enquete"}`;
+      } catch {
+        return "📊 Enquete";
+      }
     default:
       return msg.content || "";
   }
@@ -448,11 +494,12 @@ function getLastVisibleMessage(chatId: string, username: string): any {
       LEFT JOIN chat_clears cc ON cc.chat_id = m.chat_id AND cc.username = ?
       WHERE m.chat_id = ?
         AND (cc.cleared_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) > cc.cleared_at)
+        AND (m.expires_at IS NULL OR m.expires_at > ?)
       ORDER BY datetime(m.timestamp) DESC, m.id DESC
       LIMIT 1
     `,
     )
-    .get(username, chatId);
+    .get(username, chatId, nowIso());
 }
 
 function getUnreadCount(chatId: string, username: string): number {
@@ -466,12 +513,13 @@ function getUnreadCount(chatId: string, username: string): number {
         AND m.sender != ?
         AND m.is_deleted = 0
         AND (cc.cleared_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) > cc.cleared_at)
+        AND (m.expires_at IS NULL OR m.expires_at > ?)
         AND NOT EXISTS (
           SELECT 1 FROM message_reads mr WHERE mr.message_id = m.id AND mr.username = ?
         )
     `,
     )
-    .get(username, chatId, username, username) as any;
+    .get(username, chatId, username, nowIso(), username) as any;
   return row ? row.count : 0;
 }
 
@@ -675,6 +723,91 @@ async function startServer() {
     }
   };
 
+  /* --------------------------- Chat IA (Gemini) ---------------------------- */
+
+  // Responde no chat "gemini" usando a chave do servidor (.env). Sem chave, o
+  // bot avisa como configurar — nada é chamado do bundle do client. O
+  // histórico recente do chat vira o contexto (a pergunta já foi inserida).
+  async function replyAi(): Promise<void> {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    let reply: string;
+    if (!apiKey) {
+      reply = "⚠️ Configure a chave GEMINI_API_KEY no .env do servidor para ativar o chat IA.";
+    } else {
+      try {
+        const history = db
+          .prepare(
+            `SELECT sender, content FROM messages
+             WHERE chat_id = 'gemini' AND type = 'text' AND is_deleted = 0
+               AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY id DESC LIMIT 20`,
+          )
+          .all(nowIso()) as any[];
+        history.reverse();
+        const contents = history.map((m) => ({
+          role: m.sender === "Gemini" ? "model" : "user",
+          parts: [{ text: m.content }],
+        }));
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              systemInstruction: {
+                parts: [
+                  {
+                    text: "Você é o Gemini IA, assistente do chat EaE instant. Responda em português do Brasil, de forma curta e útil (até 5 frases), em texto puro sem markdown.",
+                  },
+                ],
+              },
+              contents,
+            }),
+          },
+        );
+        if (!res.ok) throw new Error(`Gemini ${res.status}`);
+        const data: any = await res.json();
+        reply =
+          data?.candidates?.[0]?.content?.parts
+            ?.map((p: any) => p.text)
+            .filter(Boolean)
+            .join("")
+            .trim() || "Não consegui gerar uma resposta. Tente de novo.";
+      } catch (err) {
+        console.error("Gemini reply failed:", err);
+        reply = "Falha ao consultar o Gemini. Tente novamente em instantes.";
+      }
+    }
+
+    const timestamp = nowIso();
+    const info = db
+      .prepare(
+        "INSERT INTO messages (sender, content, chat_id, type, timestamp, status) VALUES (?, ?, ?, 'text', ?, 'sent')",
+      )
+      .run("Gemini", reply.slice(0, 5000), AI_CHAT_ID, timestamp);
+    db.prepare("UPDATE chats SET last_message = ?, last_timestamp = ? WHERE id = ?").run(
+      reply.slice(0, 5000),
+      timestamp,
+      AI_CHAT_ID,
+    );
+    db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(AI_CHAT_ID);
+    sendToUsers(getChatParticipants(AI_CHAT_ID), {
+      type: "chat_message",
+      payload: {
+        id: info.lastInsertRowid,
+        sender: "Gemini",
+        content: reply.slice(0, 5000),
+        chatId: AI_CHAT_ID,
+        type: "text",
+        mediaUrl: null,
+        thumbnailUrl: null,
+        timestamp,
+        status: "sent",
+        isDeleted: false,
+      },
+    });
+  }
+
   /* ------------------------------- Auth ---------------------------------- */
 
   app.post("/api/register", rateLimit(60_000, 15, "register"), (req, res) => {
@@ -709,6 +842,9 @@ async function startServer() {
       db.prepare(
         "INSERT INTO users (id, username, password, avatar, bio, phone) VALUES (?, ?, ?, ?, '', ?)",
       ).run(id, username, hashedPassword, avatar, phone || null);
+
+      // Novo usuário entra no chat IA também (membership é por chat_members).
+      ensureAiChat();
 
       const token = jwt.sign({ id, username, avatar }, JWT_SECRET, { expiresIn: "30d" });
       const user = { id, username, avatar, bio: "" };
@@ -792,6 +928,96 @@ async function startServer() {
   });
 
   /* ------------------------------ Chamadas ------------------------------- */
+
+  // Busca de GIFs via Wikimedia Commons (fonte pública, sem chave). Cache
+  // em memória por query para não estourar rate limit da Wikimedia.
+  const gifCache = new Map<string, { at: number; gifs: any[] }>();
+  app.get("/api/gifs", rateLimit(60_000, 30, "gifs"), async (req, res) => {
+    const q = String(req.query.q || "")
+      .trim()
+      .slice(0, 60);
+    const key = q.toLowerCase();
+    const cached = gifCache.get(key);
+    if (cached && Date.now() - cached.at < 10 * 60 * 1000) {
+      return res.json({ gifs: cached.gifs });
+    }
+    try {
+      const url =
+        "https://commons.wikimedia.org/w/api.php?action=query&generator=search" +
+        `&gsrsearch=${encodeURIComponent(`${q} gif`)}&gsrnamespace=6&gsrlimit=24` +
+        "&prop=imageinfo&iiprop=url%7Cmime&iiurlwidth=320&format=json";
+      const r = await fetch(url, {
+        headers: { "User-Agent": "EaE-instant/1.0 (chat app)" },
+        signal: AbortSignal.timeout(8000),
+      });
+      const data: any = await r.json();
+      const pages = data?.query?.pages ? Object.values(data.query.pages) : [];
+      const gifs = (pages as any[])
+        .map((p) => {
+          const info = p?.imageinfo?.[0];
+          if (!info || info.mime !== "image/gif") return null;
+          return { title: p.title, thumb: info.thumburl || info.url, url: info.url };
+        })
+        .filter(Boolean)
+        .slice(0, 24);
+      gifCache.set(key, { at: Date.now(), gifs });
+      if (gifCache.size > 100) gifCache.delete(gifCache.keys().next().value!);
+      res.json({ gifs });
+    } catch (err) {
+      console.error("GIF search failed:", err);
+      res.status(502).json({ error: "Falha ao buscar GIFs" });
+    }
+  });
+
+  /* --------------------------- Quick replies ----------------------------- */
+
+  // Respostas prontas do usuário (atalho → texto), usadas digitando "/".
+  app.get("/api/quick-replies", (req, res) => {
+    const me = getAuthUser(req).username;
+    const rows = db
+      .prepare(
+        "SELECT id, shortcut, text, created_at as createdAt FROM quick_replies WHERE username = ? ORDER BY shortcut",
+      )
+      .all(me) as any[];
+    res.json(rows);
+  });
+
+  app.post("/api/quick-replies", (req, res) => {
+    const me = getAuthUser(req).username;
+    const shortcut = String(req.body?.shortcut || "")
+      .trim()
+      .slice(0, 40);
+    const text = String(req.body?.text || "")
+      .trim()
+      .slice(0, 2000);
+    if (!/^\/[a-z0-9_-]{2,39}$/i.test(shortcut)) {
+      return res.status(400).json({ error: "Atalho deve começar com / e ter 2+ caracteres" });
+    }
+    if (!text) return res.status(400).json({ error: "Texto vazio" });
+    const count = (
+      db.prepare("SELECT COUNT(*) as count FROM quick_replies WHERE username = ?").get(me) as any
+    ).count;
+    if (count >= 50) return res.status(400).json({ error: "Limite de 50 respostas rápidas" });
+    try {
+      const info = db
+        .prepare("INSERT INTO quick_replies (username, shortcut, text) VALUES (?, ?, ?)")
+        .run(me, shortcut, text);
+      res.json({ success: true, id: info.lastInsertRowid, shortcut, text });
+    } catch {
+      res.status(409).json({ error: "Atalho já existe" });
+    }
+  });
+
+  app.delete("/api/quick-replies/:id", (req, res) => {
+    const me = getAuthUser(req).username;
+    const id = Number(req.params.id);
+    // Number("abc") é NaN: better-sqlite3 rejeita o binding e derrubaria a
+    // requisição com 500 em vez de responder 404.
+    if (!Number.isInteger(id)) return res.status(404).json({ error: "Resposta não encontrada" });
+    const info = db.prepare("DELETE FROM quick_replies WHERE id = ? AND username = ?").run(id, me);
+    if (!info.changes) return res.status(404).json({ error: "Resposta não encontrada" });
+    res.json({ success: true });
+  });
 
   // Histórico de chamadas do usuário (recebidas e feitas), mais recentes
   // primeiro. `missed` = nunca atendida; `duration` em segundos.
@@ -1355,7 +1581,35 @@ async function startServer() {
       })
       .filter(Boolean);
 
-    const allChats = [...groupChats, ...(dmChats as any[])].sort(
+    // Chat IA: entrada própria (não é grupo com UI de grupo nem DM de usuário).
+    const aiRow = db
+      .prepare("SELECT name, avatar, last_message, last_timestamp FROM chats WHERE id = 'gemini'")
+      .get() as any;
+    const aiChat = aiRow
+      ? (() => {
+          const last = getLastVisibleMessage("gemini", username);
+          const cleared = !!db
+            .prepare("SELECT 1 FROM chat_clears WHERE chat_id = ? AND username = ?")
+            .get("gemini", username);
+          return {
+            id: "gemini",
+            name: aiRow.name || "Gemini IA",
+            avatar: aiRow.avatar || null,
+            type: "dm",
+            isOnline: true,
+            lastSeen: null,
+            last_message: last
+              ? messagePreview(last)
+              : cleared
+                ? "Nenhuma mensagem"
+                : aiRow.last_message || "Converse com a IA",
+            last_timestamp: last ? last.timestamp : aiRow.last_timestamp,
+            unreadCount: getUnreadCount("gemini", username),
+          };
+        })()
+      : null;
+
+    const allChats = [...groupChats, ...(dmChats as any[]), ...(aiChat ? [aiChat] : [])].sort(
       (a, b) => new Date(b.last_timestamp).getTime() - new Date(a.last_timestamp).getTime(),
     );
 
@@ -1826,6 +2080,7 @@ async function startServer() {
           m.pinned,
           strftime('%Y-%m-%dT%H:%M:%SZ', m.edited_at) as editedAt,
           m.forwarded_from as forwardedFrom,
+          m.expires_at as expiresAt,
           r.id as replyToId, r.sender as replyToSender, r.content as replyToContent, r.type as replyToType,
           r.thumbnail_url as replyToThumbnail
         FROM messages m
@@ -1833,10 +2088,11 @@ async function startServer() {
         LEFT JOIN chat_clears cc ON cc.chat_id = m.chat_id AND cc.username = ?
         WHERE m.chat_id = ?
           AND (cc.cleared_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) > cc.cleared_at)
+          AND (m.expires_at IS NULL OR m.expires_at > ?)
         ORDER BY datetime(m.timestamp) ASC, m.id ASC
       `,
       )
-      .all(username, chatId) as any[];
+      .all(username, chatId, nowIso()) as any[];
 
     const mappedMessages: any[] = messages.map((m) => ({
       id: m.id,
@@ -1853,6 +2109,7 @@ async function startServer() {
       pinned: !!m.pinned,
       editedAt: m.editedAt || undefined,
       forwardedFrom: m.forwardedFrom || undefined,
+      expiresAt: m.expiresAt || undefined,
       replyTo: m.replyToId
         ? {
             id: m.replyToId,
@@ -1880,6 +2137,35 @@ async function startServer() {
       mappedMessages.forEach((m) => {
         m.reactions = reactionsMap.get(m.id) || [];
       });
+
+      // Enquetes: total de votos por opção + voto do próprio usuário.
+      const pollIds = mappedMessages.filter((m) => m.type === "poll").map((m) => m.id);
+      if (pollIds.length > 0) {
+        const pollPh = pollIds.map(() => "?").join(",");
+        const rows = db
+          .prepare(
+            `SELECT message_id, choice, COUNT(*) as count FROM poll_votes
+             WHERE message_id IN (${pollPh}) GROUP BY message_id, choice`,
+          )
+          .all(...pollIds) as any[];
+        const mine = db
+          .prepare(
+            `SELECT message_id, choice FROM poll_votes
+             WHERE username = ? AND message_id IN (${pollPh})`,
+          )
+          .all(username, ...pollIds) as any[];
+        const votesMap = new Map<number, { choice: number; count: number }[]>();
+        rows.forEach((r) => {
+          if (!votesMap.has(r.message_id)) votesMap.set(r.message_id, []);
+          votesMap.get(r.message_id)!.push({ choice: r.choice, count: r.count });
+        });
+        const mineMap = new Map<number, number>(mine.map((r) => [r.message_id, r.choice]));
+        mappedMessages.forEach((m) => {
+          if (m.type !== "poll") return;
+          m.votes = votesMap.get(m.id) || [];
+          m.myVote = mineMap.has(m.id) ? mineMap.get(m.id) : undefined;
+        });
+      }
     } else {
       mappedMessages.forEach((m) => {
         m.reactions = [];
@@ -2178,14 +2464,14 @@ async function startServer() {
             return;
           }
 
-          const allowedTypes = ["text", "image", "audio", "location", "video"];
+          const allowedTypes = ["text", "image", "audio", "location", "video", "poll"];
           const type = allowedTypes.includes(payload.type) ? payload.type : "text";
           const content = typeof payload.content === "string" ? payload.content.slice(0, 5000) : "";
           const mediaUrl =
             typeof payload.mediaUrl === "string" ? payload.mediaUrl.slice(0, 2000) : null;
           if (type === "text" && !content.trim()) return;
           if (type === "location" && !content.trim() && !mediaUrl) return;
-          if (type !== "text" && type !== "location" && !mediaUrl) return;
+          if (type !== "text" && type !== "location" && type !== "poll" && !mediaUrl) return;
           // Localização vira <a href> no cliente: aceitar apenas http(s) para
           // bloquear javascript:/data: e outros esquemas perigosos.
           if (
@@ -2194,6 +2480,33 @@ async function startServer() {
             !/^https?:\/\/[^\s<>"']+$/i.test(content.trim())
           ) {
             return;
+          }
+          // Enquete: content é JSON {q, opts:[...]}. Recusar se malformada ou
+          // fora dos limites (2-6 opções, textos curtos).
+          if (type === "poll") {
+            try {
+              const poll = JSON.parse(content);
+              const opts = Array.isArray(poll?.opts) ? poll.opts : null;
+              if (
+                typeof poll?.q !== "string" ||
+                !poll.q.trim() ||
+                poll.q.length > 300 ||
+                !opts ||
+                opts.length < 2 ||
+                opts.length > 6 ||
+                opts.some((o: any) => typeof o !== "string" || !o.trim() || o.length > 120)
+              ) {
+                return;
+              }
+            } catch {
+              return;
+            }
+          }
+
+          // Mensagem efêmera: TTL de 24h — o sweep apaga e notifica todo mundo.
+          let expiresAt: string | null = null;
+          if (payload.ephemeral === true) {
+            expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
           }
 
           let replyToId: number | null = null;
@@ -2219,7 +2532,7 @@ async function startServer() {
           const timestamp = nowIso();
           const info = db
             .prepare(
-              "INSERT INTO messages (sender, content, chat_id, type, media_url, reply_to_id, thumbnail_url, forwarded_from, timestamp, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent')",
+              "INSERT INTO messages (sender, content, chat_id, type, media_url, reply_to_id, thumbnail_url, forwarded_from, timestamp, status, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent', ?)",
             )
             .run(
               sender,
@@ -2231,6 +2544,7 @@ async function startServer() {
               typeof payload.thumbnailUrl === "string" ? payload.thumbnailUrl.slice(0, 2000) : null,
               forwardedFrom,
               timestamp,
+              expiresAt,
             );
 
           db.prepare("UPDATE chats SET last_message = ?, last_timestamp = ? WHERE id = ?").run(
@@ -2273,10 +2587,16 @@ async function startServer() {
               isDeleted: false,
               replyTo,
               forwardedFrom: forwardedFrom || undefined,
+              expiresAt: expiresAt || undefined,
+              votes: type === "poll" ? [] : undefined,
             },
           };
 
           sendToUsers(getChatParticipants(chatId), broadcastMessage);
+
+          // Chat IA: a mensagem do usuário já foi entregue; agora o servidor
+          // pergunta ao Gemini e devolve a resposta como se fosse do bot.
+          if (chatId === AI_CHAT_ID) void replyAi();
 
           // Menções @usuario em grupos: avisa diretamente quem foi citado
           // (o broadcast acima já entregou a mensagem; este evento é o gatilho
@@ -2391,10 +2711,25 @@ async function startServer() {
             messageId,
           );
           db.prepare("DELETE FROM reactions WHERE message_id = ?").run(messageId);
+          db.prepare("DELETE FROM poll_votes WHERE message_id = ?").run(messageId);
+
+          // Se era a última visível, o preview da lista muda junto.
+          const last = db
+            .prepare(
+              `SELECT content, type, is_deleted FROM messages
+               WHERE chat_id = ? AND (expires_at IS NULL OR expires_at > ?)
+               ORDER BY datetime(timestamp) DESC, id DESC LIMIT 1`,
+            )
+            .get(msg.chat_id, nowIso()) as any;
+          const lastMessage = last ? messagePreview(last) : "";
+          db.prepare("UPDATE chats SET last_message = ? WHERE id = ?").run(
+            lastMessage,
+            msg.chat_id,
+          );
 
           sendToUsers(getChatParticipants(msg.chat_id), {
             type: "delete_message",
-            payload: { messageId, chatId: msg.chat_id },
+            payload: { messageId, chatId: msg.chat_id, lastMessage },
           });
           return;
         }
@@ -2438,6 +2773,48 @@ async function startServer() {
           sendToUsers(getChatParticipants(msg.chat_id), {
             type: "message_pinned",
             payload: { messageId, chatId: msg.chat_id, pinned },
+          });
+          return;
+        }
+
+        if (message.type === "poll_vote") {
+          const messageId = Number(message.payload?.messageId);
+          const choice = Number(message.payload?.choice);
+          if (!messageId || !Number.isInteger(choice)) return;
+          const msg = db
+            .prepare("SELECT id, chat_id, type, content, is_deleted FROM messages WHERE id = ?")
+            .get(messageId) as any;
+          if (
+            !msg ||
+            msg.is_deleted ||
+            msg.type !== "poll" ||
+            !isChatParticipant(msg.chat_id, sender)
+          ) {
+            return;
+          }
+          let optCount = 0;
+          try {
+            optCount = (JSON.parse(msg.content)?.opts?.length as number) || 0;
+          } catch {
+            return;
+          }
+          if (choice < 0 || choice >= optCount) return;
+
+          // Um voto por usuário; trocar de opção atualiza (upsert).
+          db.prepare(
+            `INSERT INTO poll_votes (message_id, username, choice) VALUES (?, ?, ?)
+             ON CONFLICT(message_id, username) DO UPDATE SET choice = excluded.choice`,
+          ).run(messageId, sender, choice);
+
+          const votes = db
+            .prepare(
+              "SELECT choice, COUNT(*) as count FROM poll_votes WHERE message_id = ? GROUP BY choice",
+            )
+            .all(messageId) as { choice: number; count: number }[];
+
+          sendToUsers(getChatParticipants(msg.chat_id), {
+            type: "poll_updated",
+            payload: { messageId, chatId: msg.chat_id, votes, votedBy: sender, choice },
           });
           return;
         }
@@ -2495,6 +2872,17 @@ async function startServer() {
         if (message.type === "delete_chat") {
           const chatId = String(message.payload?.chatId || "");
           if (!chatId || !isChatParticipant(chatId, sender)) return;
+
+          if (chatId === AI_CHAT_ID) {
+            // Chat IA é permanente (todo usuário é membro). Remover a
+            // membership aqui descartaria em silêncio as mensagens do usuário
+            // para sempre, então "apagar" limpa só o histórico dele.
+            db.prepare(
+              "INSERT INTO chat_clears (chat_id, username, cleared_at) VALUES (?, ?, ?) ON CONFLICT(chat_id, username) DO UPDATE SET cleared_at = excluded.cleared_at",
+            ).run(chatId, sender, nowIso());
+            sendToUser(sender, { type: "clear_chat", payload: { chatId } });
+            return;
+          }
 
           if (chatId.startsWith("dm-")) {
             db.prepare(
@@ -2668,7 +3056,7 @@ async function startServer() {
     console.log(`Server running on http://${HOST}:${PORT}`);
   });
 
-  // Periodic job to clean up expired statuses.
+  // Periodic job to clean up expired statuses and ephemeral messages.
   setInterval(
     () => {
       try {
@@ -2682,11 +3070,51 @@ async function startServer() {
           db.prepare(`DELETE FROM statuses WHERE id IN (${placeholders})`).run(...ids);
           console.log(`Cleaned ${ids.length} expired statuses`);
         }
+
+        // Mensagens efémeras: apaga e avisa todo mundo para sumir da UI.
+        const now = nowIso();
+        const eph = db
+          .prepare(
+            "SELECT id, chat_id FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?",
+          )
+          .all(now) as any[];
+        const byChat = new Map<string, number[]>();
+        for (const m of eph) {
+          db.prepare("DELETE FROM poll_votes WHERE message_id = ?").run(m.id);
+          db.prepare("DELETE FROM reactions WHERE message_id = ?").run(m.id);
+          db.prepare("DELETE FROM message_reads WHERE message_id = ?").run(m.id);
+          db.prepare("DELETE FROM messages WHERE id = ?").run(m.id);
+          const ids = byChat.get(m.chat_id) || [];
+          ids.push(m.id);
+          byChat.set(m.chat_id, ids);
+        }
+        // A efêmera pode ser a última da conversa: recalcula o preview da
+        // lista e manda junto no delete para o cliente atualizar na hora
+        // (senão o texto apagado fica até o próximo refresh).
+        for (const [chatId, ids] of byChat) {
+          const participants = getChatParticipants(chatId);
+          const last = db
+            .prepare(
+              `SELECT content, type, is_deleted FROM messages
+               WHERE chat_id = ? AND (expires_at IS NULL OR expires_at > ?)
+               ORDER BY datetime(timestamp) DESC, id DESC LIMIT 1`,
+            )
+            .get(chatId, now) as any;
+          const lastMessage = last ? messagePreview(last) : "";
+          db.prepare("UPDATE chats SET last_message = ? WHERE id = ?").run(lastMessage, chatId);
+          for (const id of ids) {
+            sendToUsers(participants, {
+              type: "delete_message",
+              payload: { messageId: id, chatId, lastMessage },
+            });
+          }
+        }
+        if (eph.length) console.log(`Cleaned ${eph.length} ephemeral messages`);
       } catch (err) {
-        console.error("Status cleanup job failed:", err);
+        console.error("Cleanup job failed:", err);
       }
     },
-    60 * 60 * 1000,
+    5 * 60 * 1000,
   );
 
   const shutdown = () => {

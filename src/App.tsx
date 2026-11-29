@@ -53,6 +53,7 @@ import {
   Monitor,
   ArrowDownLeft,
   ArrowUpRight,
+  Timer,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Message, Chat, GroupMember } from "./types";
@@ -129,6 +130,42 @@ const isEmojiOnly = (text?: string): boolean => {
   const t = (text || "").trim();
   if (!t || t.length > 64) return false;
   return /^(?:\p{Extended_Pictographic}|\p{Emoji_Presentation}|\uFE0F|\u200D|\s)+$/u.test(t);
+};
+
+// Texto curto usado na lista de chats e nas notificações. Enquete precisa de
+// ramo próprio: o `content` é JSON e apareceria cru na lista.
+const messagePreviewText = (m?: { type?: string; content?: string } | null): string => {
+  if (!m) return "";
+  if (m.type === "image") return "📷 Foto";
+  if (m.type === "video") return "📹 Vídeo";
+  if (m.type === "audio") return "🎵 Áudio";
+  if (m.type === "location") return "📍 Localização";
+  if (m.type === "poll") return "📊 Enquete";
+  return m.content || "";
+};
+
+// Enquete: `content` é `{ q, opts: [...] }`. Devolve null se malformado —
+// nunca confiar no JSON que vem do broadcast.
+const parsePoll = (content?: string): { q: string; opts: string[] } | null => {
+  try {
+    const p = JSON.parse(content || "");
+    if (typeof p?.q !== "string" || !Array.isArray(p.opts)) return null;
+    const opts = p.opts.filter((o: unknown): o is string => typeof o === "string");
+    if (opts.length < 2) return null;
+    return { q: p.q, opts };
+  } catch {
+    return null;
+  }
+};
+
+// Tempo restante de uma mensagem efêmera, ou null se não for/ainda não expirou.
+const ephemeralRemaining = (expiresAt?: string): string | null => {
+  if (!expiresAt) return null;
+  const ms = new Date(expiresAt).getTime() - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const h = Math.floor(ms / 3_600_000);
+  const m = Math.floor((ms % 3_600_000) / 60_000);
+  return h > 0 ? `${h}h${m > 0 ? ` ${m}m` : ""}` : `${Math.max(1, m)}m`;
 };
 
 const highlightSegments = (text: string, query: string): React.ReactNode[] => {
@@ -1298,6 +1335,7 @@ const ChatWindow = ({
   onPinMessage,
   onTyping,
   onReaction,
+  onPollVote,
   chats,
   onForwardMessage,
   onClearChat,
@@ -1313,9 +1351,10 @@ const ChatWindow = ({
   messages: Message[];
   onSendMessage: (
     content: string,
-    type?: "text" | "image" | "audio" | "video" | "location",
+    type?: "text" | "image" | "audio" | "video" | "location" | "poll",
     mediaUrl?: string,
     replyToId?: number,
+    ephemeral?: boolean,
   ) => void;
   onBack: () => void;
   isGeminiChat: boolean;
@@ -1326,6 +1365,7 @@ const ChatWindow = ({
   onPinMessage: (id: number, pinned: boolean) => void;
   onTyping: (isTyping: boolean) => void;
   onReaction: (messageId: number, emoji: string) => void;
+  onPollVote: (messageId: number, choice: number) => void;
   chats: Chat[];
   onForwardMessage: (targetChatId: string, messageIds: number[]) => void;
   onClearChat: () => void;
@@ -1380,6 +1420,20 @@ const ChatWindow = ({
 
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
 
+  // Fase 6: mensagem efêmera (TTL de 24h no servidor) e enquete.
+  const [sendEphemeral, setSendEphemeral] = useState(false);
+  const [showPollPicker, setShowPollPicker] = useState(false);
+  const [pollQuestion, setPollQuestion] = useState("");
+  const [pollOptions, setPollOptions] = useState<string[]>(["", ""]);
+  // Respostas rápidas: atalho "/x" no composer + gerenciador.
+  const [quickReplies, setQuickReplies] = useState<
+    { id: number; shortcut: string; text: string }[]
+  >([]);
+  const [showQuickMgr, setShowQuickMgr] = useState(false);
+  const [qrShortcut, setQrShortcut] = useState("");
+  const [qrText, setQrText] = useState("");
+  const [qrError, setQrError] = useState("");
+
   const [isRecordingVideo, setIsRecordingVideo] = useState(false);
   const [videoStream, setVideoStream] = useState<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -1424,37 +1478,40 @@ const ChatWindow = ({
 
   const [showGifPicker, setShowGifPicker] = useState(false);
   const [gifSearchQuery, setGifSearchQuery] = useState("");
-  const [gifs, setGifs] = useState<string[]>([]);
+  const [gifs, setGifs] = useState<{ title: string; thumb: string; url: string }[]>([]);
   const [isLoadingGifs, setIsLoadingGifs] = useState(false);
+  const [gifError, setGifError] = useState("");
   const [isContactInfoOpen, setIsContactInfoOpen] = useState(false);
   const [contactInfo, setContactInfo] = useState<any>(null);
 
-  // Mock GIF search
+  // Busca real de GIFs no servidor (Wikimedia Commons), com debounce.
   useEffect(() => {
-    if (showGifPicker) {
+    if (!showGifPicker) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
       setIsLoadingGifs(true);
-      // Simulate API call
-      setTimeout(() => {
-        const mockGifs = [
-          "https://media.tenor.com/m805qG8ySjoAAAAM/cat-typing.gif",
-          "https://media.tenor.com/2nZ39kM0j14AAAAM/coding.gif",
-          "https://media.tenor.com/pUjQY0A5u6YAAAAM/thumbs-up.gif",
-          "https://media.tenor.com/11246197368524327339/funny-dog.gif",
-          "https://media.tenor.com/15942846566411585236/excited-minions.gif",
-          "https://media.tenor.com/1493630467339462955/confused-travolta.gif",
-          "https://media.tenor.com/15132537238733226998/party-parrot.gif",
-          "https://media.tenor.com/10565863266922826666/thinking-emoji.gif",
-        ];
-        // Filter if query exists (simple mock filter)
-        if (gifSearchQuery) {
-          // Just shuffle for demo effect on search
-          setGifs([...mockGifs].sort(() => Math.random() - 0.5));
-        } else {
-          setGifs(mockGifs);
-        }
-        setIsLoadingGifs(false);
-      }, 500);
-    }
+      setGifError("");
+      apiFetch(`/api/gifs?q=${encodeURIComponent(gifSearchQuery.trim())}`, {
+        signal: controller.signal,
+      })
+        .then((res) => (res.ok ? res.json() : Promise.reject(new Error("gif"))))
+        .then((data) => {
+          if (controller.signal.aborted) return;
+          setGifs(Array.isArray(data.gifs) ? data.gifs : []);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || err?.name === "AbortError") return;
+          setGifs([]);
+          setGifError("Não foi possível buscar GIFs.");
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setIsLoadingGifs(false);
+        });
+    }, 400);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [showGifPicker, gifSearchQuery]);
 
   useEffect(() => {
@@ -1488,6 +1545,10 @@ const ChatWindow = ({
     setEditingMessageId(null);
     setEditDraft("");
     setMentionQuery(null);
+    setSendEphemeral(false);
+    setShowPollPicker(false);
+    setPollQuestion("");
+    setPollOptions(["", ""]);
     // Saindo da conversa a sessão Gemini Live não tem mais UI para ser
     // parada — encerra aqui para o microfone não ficar aberto.
     if (sessionRef.current) stopLiveChat();
@@ -1546,6 +1607,13 @@ const ChatWindow = ({
     }
   }, [messages, isTyping]);
 
+  // Relógio dos contadores de mensagens efémeras ("23h 59m" → "23h 58m").
+  const [, setEphemeralTick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setEphemeralTick((n) => n + 1), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
   const handleSend = () => {
     if (attachments.some((att) => att.progress < 100 && !att.error)) {
       alert("Aguarde o upload dos anexos terminar.");
@@ -1555,14 +1623,14 @@ const ChatWindow = ({
     if (input.trim() || attachments.length > 0) {
       // Send text message if exists
       if (input.trim()) {
-        onSendMessage(input, undefined, undefined, replyingTo?.id);
+        onSendMessage(input, undefined, undefined, replyingTo?.id, sendEphemeral);
       }
 
       // Send attachments
       attachments.forEach((att) => {
         if (att.url) {
           const type = att.file.type.startsWith("video/") ? "video" : "image";
-          onSendMessage("", type, att.url, replyingTo?.id);
+          onSendMessage("", type, att.url, replyingTo?.id, sendEphemeral);
         }
         URL.revokeObjectURL(att.preview);
       });
@@ -1571,7 +1639,99 @@ const ChatWindow = ({
       setAttachments([]);
       setReplyingTo(null);
       setShowEmoji(false);
+      // Efêmera é modo de uma mensagem: volta ao normal depois de enviar.
+      setSendEphemeral(false);
     }
+  };
+
+  // Enquete: o payload é JSON `{ q, opts }` — o servidor valida formato e
+  // limites (2 a opções de até 120 caracteres) antes de gravar/broadcastar.
+  const handleSendPoll = () => {
+    const q = pollQuestion.trim();
+    const opts = pollOptions.map((o) => o.trim()).filter(Boolean);
+    if (!q) {
+      alert("Escreva a pergunta da enquete.");
+      return;
+    }
+    if (opts.length < 2) {
+      alert("Informe pelo menos duas opções.");
+      return;
+    }
+    if (opts.length > 6) {
+      alert("Uma enquete pode ter no máximo 6 opções.");
+      return;
+    }
+    onSendMessage(JSON.stringify({ q, opts }), "poll", undefined, replyingTo?.id, sendEphemeral);
+    setShowPollPicker(false);
+    setPollQuestion("");
+    setPollOptions(["", ""]);
+    setReplyingTo(null);
+    setSendEphemeral(false);
+  };
+
+  /* ------------------------ Respostas rápidas --------------------------- */
+
+  const loadQuickReplies = () => {
+    apiFetch("/api/quick-replies")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((data: any) => setQuickReplies(Array.isArray(data) ? data : []))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadQuickReplies();
+    // Recarrega ao trocar de conversa: o atalho é do usuário, mas o estado
+    // pode ter mudado em outra aba.
+  }, [chat?.id]);
+
+  // "/" no início (sem espaço) abre as sugestões de atalho.
+  const quickQuery = input.startsWith("/") && !/\s/.test(input) ? input : "";
+  const quickMatches = quickQuery
+    ? quickReplies.filter((q) => q.shortcut.toLowerCase().startsWith(quickQuery.toLowerCase()))
+    : [];
+
+  const applyQuickReply = (text: string) => {
+    setInput(text);
+    setTimeout(() => textareaRef.current?.focus(), 0);
+  };
+
+  const saveQuickReply = async () => {
+    const shortcut = qrShortcut.trim();
+    const text = qrText.trim();
+    if (!/^\/[a-z0-9_-]{2,39}$/i.test(shortcut)) {
+      setQrError("O atalho deve começar com / e ter 2+ caracteres.");
+      return;
+    }
+    if (!text) {
+      setQrError("Escreva o texto da resposta.");
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/quick-replies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shortcut, text }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setQrError(data?.error || "Não foi possível salvar.");
+        return;
+      }
+      setQrShortcut("");
+      setQrText("");
+      setQrError("");
+      loadQuickReplies();
+    } catch {
+      setQrError("Falha de rede ao salvar.");
+    }
+  };
+
+  const deleteQuickReply = (id: number) => {
+    apiFetch(`/api/quick-replies/${id}`, { method: "DELETE" })
+      .then((r) => {
+        if (r.ok) setQuickReplies((prev) => prev.filter((q) => q.id !== id));
+      })
+      .catch(() => {});
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2565,7 +2725,7 @@ const ChatWindow = ({
                       >
                         Dados do grupo
                       </button>
-                    ) : (
+                    ) : chat?.id === "gemini" ? null : (
                       <button
                         onClick={() => {
                           setIsDropdownOpen(false);
@@ -2607,19 +2767,22 @@ const ChatWindow = ({
                         const body = messages
                           .map((m) => {
                             const when = formatSP(m.timestamp, "dd/MM/yyyy HH:mm");
+                            const poll = m.type === "poll" ? parsePoll(m.content) : null;
                             const text = m.isDeleted
                               ? "[mensagem apagada]"
-                              : m.type === "text"
-                                ? m.content
-                                : m.type === "image"
-                                  ? `[foto] ${m.mediaUrl || ""}`
-                                  : m.type === "video"
-                                    ? `[vídeo] ${m.mediaUrl || ""}`
-                                    : m.type === "audio"
-                                      ? `[áudio] ${m.mediaUrl || ""}`
-                                      : m.type === "location"
-                                        ? `[localização] ${m.content}`
-                                        : m.content || "";
+                              : poll
+                                ? `[enquete] ${poll.q} — ${poll.opts.join(" | ")}`
+                                : m.type === "text"
+                                  ? m.content
+                                  : m.type === "image"
+                                    ? `[foto] ${m.mediaUrl || ""}`
+                                    : m.type === "video"
+                                      ? `[vídeo] ${m.mediaUrl || ""}`
+                                      : m.type === "audio"
+                                        ? `[áudio] ${m.mediaUrl || ""}`
+                                        : m.type === "location"
+                                          ? `[localização] ${m.content}`
+                                          : m.content || "";
                             return `[${when}] ${m.sender}: ${text}`;
                           })
                           .join("\n");
@@ -2696,8 +2859,8 @@ const ChatWindow = ({
                 {pinned.sender}
               </div>
               <div className="text-xs truncate opacity-80">
-                {pinned.type === "text"
-                  ? pinned.content
+                {pinned.type === "text" || pinned.type === "poll"
+                  ? messagePreviewText(pinned)
                   : pinned.type === "image"
                     ? "📷 Foto"
                     : pinned.type === "video"
@@ -2928,13 +3091,7 @@ const ChatWindow = ({
                       >
                         <div className="font-semibold text-emerald-600">{msg.replyTo.sender}</div>
                         <div className="truncate text-gray-600">
-                          {msg.replyTo.type === "image"
-                            ? "📷 Foto"
-                            : msg.replyTo.type === "video"
-                              ? "📹 Vídeo"
-                              : msg.replyTo.type === "audio"
-                                ? "🎵 Áudio"
-                                : msg.replyTo.content}
+                          {messagePreviewText(msg.replyTo)}
                         </div>
                       </div>
                     )}
@@ -3047,6 +3204,79 @@ const ChatWindow = ({
                           </span>
                         )}
                       </div>
+                    ) : msg.type === "poll" ? (
+                      (() => {
+                        const poll = parsePoll(msg.content);
+                        if (!poll) {
+                          return <div className="text-sm opacity-70">📊 Enquete indisponível</div>;
+                        }
+                        const total = (msg.votes || []).reduce((s, v) => s + v.count, 0);
+                        const voted = typeof msg.myVote === "number";
+                        return (
+                          <div className="mb-1 min-w-[220px] max-w-full">
+                            <p className="font-medium mb-2 break-words">📊 {poll.q}</p>
+                            <div className="flex flex-col gap-1.5">
+                              {poll.opts.map((opt, i) => {
+                                const count = msg.votes?.find((v) => v.choice === i)?.count || 0;
+                                const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+                                const mine = msg.myVote === i;
+                                return (
+                                  <button
+                                    key={`${i}-${opt}`}
+                                    type="button"
+                                    disabled={msg.isDeleted}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onPollVote(msg.id, i);
+                                    }}
+                                    className={cn(
+                                      "relative overflow-hidden rounded-lg border px-3 py-2 text-left text-sm transition-colors disabled:cursor-default",
+                                      isDarkMode
+                                        ? "border-gray-600 hover:border-emerald-500"
+                                        : "border-gray-200 hover:border-emerald-500",
+                                      mine &&
+                                        (isDarkMode
+                                          ? "border-emerald-500 bg-emerald-900/30"
+                                          : "border-emerald-500 bg-emerald-50"),
+                                    )}
+                                  >
+                                    {voted && (
+                                      <span
+                                        className={cn(
+                                          "absolute inset-y-0 left-0",
+                                          mine ? "bg-emerald-500/30" : "bg-emerald-500/15",
+                                        )}
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    )}
+                                    <span className="relative flex items-center justify-between gap-3">
+                                      <span className="break-words">
+                                        {mine ? "✓ " : ""}
+                                        {opt}
+                                      </span>
+                                      {voted && (
+                                        <span className="text-xs font-semibold shrink-0">
+                                          {pct}%
+                                        </span>
+                                      )}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <p
+                              className={cn(
+                                "text-[11px] mt-1.5",
+                                isDarkMode ? "text-gray-400" : "text-gray-500",
+                              )}
+                            >
+                              {voted
+                                ? `${total} voto${total === 1 ? "" : "s"} · toque para trocar`
+                                : `${total > 0 ? `${total} voto${total === 1 ? "" : "s"} · ` : ""}escolha uma opção`}
+                            </p>
+                          </div>
+                        );
+                      })()
                     ) : isEmojiOnly(msg.content) ? (
                       <div className="text-4xl leading-snug py-0.5">{msg.content}</div>
                     ) : (
@@ -3058,6 +3288,22 @@ const ChatWindow = ({
                       </div>
                     )}
                     <div className="flex justify-end items-center gap-1 mt-1 select-none">
+                      {(() => {
+                        const left = msg.expiresAt ? ephemeralRemaining(msg.expiresAt) : null;
+                        if (!left) return null;
+                        return (
+                          <span
+                            className={cn(
+                              "flex items-center gap-0.5 text-[10px] font-medium",
+                              isDarkMode ? "text-amber-400" : "text-amber-600",
+                            )}
+                            title="Mensagem efêmera: o servidor apaga em 24h"
+                          >
+                            <Timer size={10} />
+                            {left}
+                          </span>
+                        );
+                      })()}
                       <span
                         className={cn(
                           "text-xs font-medium min-w-[45px] text-right",
@@ -3298,6 +3544,26 @@ const ChatWindow = ({
             >
               <Smile size={24} />
             </button>
+            {/* Efêmera: o servidor grava expires_at (+24h) e o sweep apaga. */}
+            <button
+              type="button"
+              onClick={() => setSendEphemeral((v) => !v)}
+              title={
+                sendEphemeral
+                  ? "Mensagem efêmera ativa: será apagada em 24h"
+                  : "Enviar como mensagem efêmera (apagada em 24h)"
+              }
+              className={cn(
+                "p-2 -m-1 rounded-full transition-colors shrink-0",
+                sendEphemeral
+                  ? "text-amber-500 bg-amber-500/10"
+                  : isDarkMode
+                    ? "text-gray-400 hover:bg-gray-700"
+                    : "text-gray-500 hover:bg-gray-200",
+              )}
+            >
+              <Timer size={24} />
+            </button>
             <div className="relative shrink-0">
               <button
                 type="button"
@@ -3365,6 +3631,32 @@ const ChatWindow = ({
                       </div>
                       <span className="text-sm font-medium text-gray-700">GIFs</span>
                     </div>
+                    <div
+                      className="flex items-center gap-3 p-2 hover:bg-gray-50 rounded-lg cursor-pointer transition-colors"
+                      onClick={() => {
+                        setShowPollPicker(true);
+                        setShowGifPicker(false);
+                        setShowAttach(false);
+                      }}
+                    >
+                      <div className="w-8 h-8 rounded-full bg-amber-100 flex items-center justify-center text-amber-600">
+                        <BarChart3 size={16} />
+                      </div>
+                      <span className="text-sm font-medium text-gray-700">Enquete</span>
+                    </div>
+                    <div
+                      className="flex items-center gap-3 p-2 hover:bg-gray-50 rounded-lg cursor-pointer transition-colors"
+                      onClick={() => {
+                        setShowQuickMgr(true);
+                        setShowAttach(false);
+                        setQrError("");
+                      }}
+                    >
+                      <div className="w-8 h-8 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600">
+                        <MessageSquare size={16} />
+                      </div>
+                      <span className="text-sm font-medium text-gray-700">Respostas rápidas</span>
+                    </div>
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -3387,6 +3679,130 @@ const ChatWindow = ({
             />
 
             <div className="flex-1 flex flex-col gap-2">
+              {/* Criador de enquete (Fase 6): abre acima da caixa de texto. */}
+              <AnimatePresence>
+                {showPollPicker && (
+                  <motion.div
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: "auto" }}
+                    exit={{ opacity: 0, height: 0 }}
+                    className={cn(
+                      "w-full rounded-xl overflow-hidden flex flex-col shadow-sm border",
+                      isDarkMode ? "bg-gray-800 border-gray-700" : "bg-white border-gray-200",
+                    )}
+                  >
+                    <div
+                      className={cn(
+                        "p-2 border-b flex items-center justify-between",
+                        isDarkMode ? "border-gray-700" : "border-gray-100",
+                      )}
+                    >
+                      <span className="text-sm font-semibold">Nova enquete</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowPollPicker(false)}
+                        className="p-1 rounded-full hover:bg-gray-100 dark:hover:bg-gray-700"
+                        title="Fechar"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                    <div className="p-2 flex flex-col gap-2 max-h-44 overflow-y-auto custom-scrollbar">
+                      <input
+                        type="text"
+                        value={pollQuestion}
+                        onChange={(e) => setPollQuestion(e.target.value)}
+                        maxLength={300}
+                        placeholder="Pergunta da enquete"
+                        className={cn(
+                          "w-full rounded-lg border px-3 py-2 text-sm outline-none focus:border-emerald-500",
+                          isDarkMode
+                            ? "bg-gray-900 border-gray-700 text-white placeholder-gray-400"
+                            : "bg-white border-gray-200 text-gray-900 placeholder-gray-500",
+                        )}
+                      />
+                      {pollOptions.map((opt, i) => (
+                        <div key={i} className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={opt}
+                            onChange={(e) =>
+                              setPollOptions((prev) =>
+                                prev.map((p, j) => (j === i ? e.target.value : p)),
+                              )
+                            }
+                            maxLength={120}
+                            placeholder={`Opção ${i + 1}`}
+                            className={cn(
+                              "flex-1 rounded-lg border px-3 py-2 text-sm outline-none focus:border-emerald-500",
+                              isDarkMode
+                                ? "bg-gray-900 border-gray-700 text-white placeholder-gray-400"
+                                : "bg-white border-gray-200 text-gray-900 placeholder-gray-500",
+                            )}
+                          />
+                          {pollOptions.length > 2 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPollOptions((prev) => prev.filter((_, j) => j !== i))
+                              }
+                              className="p-1.5 rounded-full text-gray-400 hover:text-red-500 hover:bg-gray-100 dark:hover:bg-gray-700"
+                              title="Remover opção"
+                            >
+                              <X size={14} />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      {pollOptions.length < 6 && (
+                        <button
+                          type="button"
+                          onClick={() => setPollOptions((prev) => [...prev, ""])}
+                          className={cn(
+                            "self-start text-xs px-2 py-1 rounded-md",
+                            isDarkMode
+                              ? "text-emerald-400 hover:bg-gray-700"
+                              : "text-emerald-600 hover:bg-emerald-50",
+                          )}
+                        >
+                          + Adicionar opção
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      className={cn(
+                        "p-2 border-t flex items-center justify-between gap-2",
+                        isDarkMode ? "border-gray-700" : "border-gray-100",
+                      )}
+                    >
+                      <span className="text-[11px] text-gray-400">
+                        {pollOptions.filter((o) => o.trim()).length}/6 opções
+                      </span>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowPollPicker(false)}
+                          className={cn(
+                            "text-sm px-3 py-1.5 rounded-lg",
+                            isDarkMode
+                              ? "text-gray-300 hover:bg-gray-700"
+                              : "text-gray-600 hover:bg-gray-100",
+                          )}
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSendPoll}
+                          className="text-sm px-3 py-1.5 rounded-lg bg-emerald-500 text-white hover:bg-emerald-600"
+                        >
+                          Criar enquete
+                        </button>
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
               <AnimatePresence>
                 {showGifPicker && (
                   <motion.div
@@ -3434,14 +3850,24 @@ const ChatWindow = ({
                         <div className="col-span-4 flex justify-center items-center h-full">
                           <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
                         </div>
+                      ) : gifError ? (
+                        <div className="col-span-4 flex justify-center items-center h-full text-xs text-gray-500">
+                          {gifError}
+                        </div>
+                      ) : gifs.length === 0 ? (
+                        <div className="col-span-4 flex justify-center items-center h-full text-xs text-gray-500">
+                          Nenhum GIF encontrado.
+                        </div>
                       ) : (
-                        gifs.map((gif, idx) => (
+                        gifs.map((gif) => (
                           <img
-                            key={idx}
-                            src={gif}
-                            alt="GIF"
+                            key={gif.url}
+                            src={gif.thumb}
+                            alt={gif.title}
+                            title={gif.title}
+                            loading="lazy"
                             className="w-full h-20 object-cover rounded cursor-pointer hover:opacity-80 transition-opacity"
-                            onClick={() => handleSendGif(gif)}
+                            onClick={() => handleSendGif(gif.url)}
                           />
                         ))
                       )}
@@ -3510,13 +3936,7 @@ const ChatWindow = ({
                       Respondendo a {replyingTo.sender}
                     </div>
                     <div className="text-xs text-gray-500 truncate">
-                      {replyingTo.type === "image"
-                        ? "📷 Foto"
-                        : replyingTo.type === "video"
-                          ? "📹 Vídeo"
-                          : replyingTo.type === "audio"
-                            ? "🎵 Áudio"
-                            : replyingTo.content}
+                      {messagePreviewText(replyingTo)}
                     </div>
                   </div>
                   <button
@@ -3549,6 +3969,11 @@ const ChatWindow = ({
                       I
                     </button>
                   </div>
+                  {sendEphemeral && (
+                    <span className="text-[11px] font-medium text-amber-500">
+                      ⏱ efêmera · apaga em 24h
+                    </span>
+                  )}
                   <span
                     className={cn(
                       "text-xs",
@@ -3604,6 +4029,11 @@ const ChatWindow = ({
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
+                      // "/" com sugestões de resposta rápida: Enter aplica a 1ª.
+                      if (quickMatches.length > 0) {
+                        applyQuickReply(quickMatches[0].text);
+                        return;
+                      }
                       // Com o seletor de menção aberto, Enter escolhe o 1º item.
                       const filtered = mentionMembers.filter((m) =>
                         m.username.toLowerCase().includes((mentionQuery || "").toLowerCase()),
@@ -3669,6 +4099,47 @@ const ChatWindow = ({
                     )}
                   </div>
                 )}
+                {quickMatches.length > 0 && (
+                  <div
+                    className={cn(
+                      "absolute bottom-full left-0 mb-2 w-72 max-h-48 overflow-y-auto custom-scrollbar rounded-xl shadow-xl border z-50",
+                      isDarkMode ? "bg-gray-800 border-gray-700" : "bg-white border-gray-200",
+                    )}
+                  >
+                    <div
+                      className={cn(
+                        "px-3 py-1.5 text-[11px] uppercase tracking-wide border-b",
+                        isDarkMode
+                          ? "text-gray-400 border-gray-700"
+                          : "text-gray-400 border-gray-100",
+                      )}
+                    >
+                      Respostas rápidas
+                    </div>
+                    {quickMatches.slice(0, 8).map((q) => (
+                      <button
+                        key={q.id}
+                        type="button"
+                        className="w-full text-left px-3 py-2 text-sm hover:bg-emerald-50 dark:hover:bg-gray-700"
+                        onClick={() => applyQuickReply(q.text)}
+                      >
+                        <span
+                          className={cn(
+                            "font-mono font-semibold",
+                            isDarkMode ? "text-emerald-400" : "text-emerald-600",
+                          )}
+                        >
+                          {q.shortcut}
+                        </span>
+                        <span
+                          className={cn("ml-2", isDarkMode ? "text-gray-300" : "text-gray-600")}
+                        >
+                          {q.text.length > 48 ? `${q.text.slice(0, 48)}…` : q.text}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {isUploading && (
                   <div className="absolute inset-0 bg-white/80 flex items-center justify-center rounded-xl">
                     <div className="w-4 h-4 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
@@ -3724,6 +4195,121 @@ const ChatWindow = ({
           </>
         )}
       </div>
+
+      {/* Gerenciador de respostas rápidas (Fase 6) */}
+      <AnimatePresence>
+        {showQuickMgr && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4"
+            onClick={() => setShowQuickMgr(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className={cn(
+                "w-full max-w-md rounded-xl shadow-xl border max-h-[85vh] flex flex-col",
+                isDarkMode
+                  ? "bg-gray-800 border-gray-700 text-gray-100"
+                  : "bg-white border-gray-200 text-gray-900",
+              )}
+            >
+              <div
+                className={cn(
+                  "flex items-center justify-between px-4 py-3 border-b",
+                  isDarkMode ? "border-gray-700" : "border-gray-100",
+                )}
+              >
+                <h3 className="font-semibold">Respostas rápidas</h3>
+                <button
+                  onClick={() => setShowQuickMgr(false)}
+                  className="p-1 rounded-full hover:bg-gray-100 dark:hover:bg-gray-700"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="p-4 flex flex-col gap-2 border-b dark:border-gray-700 border-gray-100">
+                <input
+                  type="text"
+                  value={qrShortcut}
+                  onChange={(e) => setQrShortcut(e.target.value)}
+                  placeholder="Atalho (ex.: /obrigado)"
+                  maxLength={40}
+                  className={cn(
+                    "rounded-lg border px-3 py-2 text-sm outline-none focus:border-emerald-500",
+                    isDarkMode
+                      ? "bg-gray-900 border-gray-700 text-white placeholder-gray-400"
+                      : "bg-white border-gray-200 text-gray-900 placeholder-gray-500",
+                  )}
+                />
+                <textarea
+                  value={qrText}
+                  onChange={(e) => setQrText(e.target.value)}
+                  placeholder="Texto da resposta"
+                  maxLength={2000}
+                  rows={3}
+                  className={cn(
+                    "rounded-lg border px-3 py-2 text-sm outline-none resize-none focus:border-emerald-500",
+                    isDarkMode
+                      ? "bg-gray-900 border-gray-700 text-white placeholder-gray-400"
+                      : "bg-white border-gray-200 text-gray-900 placeholder-gray-500",
+                  )}
+                />
+                {qrError && <p className="text-xs text-red-500">{qrError}</p>}
+                <button
+                  onClick={saveQuickReply}
+                  className="self-start text-sm px-3 py-1.5 rounded-lg bg-emerald-500 text-white hover:bg-emerald-600"
+                >
+                  Salvar atalho
+                </button>
+              </div>
+
+              <div className="p-4 overflow-y-auto custom-scrollbar flex flex-col gap-2">
+                {quickReplies.length === 0 ? (
+                  <p className="text-sm text-gray-400">
+                    Nenhuma resposta rápida. Digite <span className="font-mono">/</span> no campo
+                    para usar.
+                  </p>
+                ) : (
+                  quickReplies.map((q) => (
+                    <div
+                      key={q.id}
+                      className={cn(
+                        "flex items-start justify-between gap-2 rounded-lg border px-3 py-2",
+                        isDarkMode ? "border-gray-700" : "border-gray-100",
+                      )}
+                    >
+                      <div className="min-w-0">
+                        <span
+                          className={cn(
+                            "font-mono text-sm font-semibold",
+                            isDarkMode ? "text-emerald-400" : "text-emerald-600",
+                          )}
+                        >
+                          {q.shortcut}
+                        </span>
+                        <p className="text-sm break-words opacity-80">{q.text}</p>
+                      </div>
+                      <button
+                        onClick={() => deleteQuickReply(q.id)}
+                        className="p-1.5 rounded-full text-gray-400 hover:text-red-500 hover:bg-gray-100 dark:hover:bg-gray-700 shrink-0"
+                        title="Excluir"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Live API Overlay */}
       <AnimatePresence>
@@ -5535,6 +6121,17 @@ export default function App() {
   const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => loadNotificationPrefs());
   const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
   const [isConnected, setIsConnected] = useState(true);
+  // Efémeras vencidas somem da UI sem esperar o sweep do servidor (5 min).
+  useEffect(() => {
+    const dropExpired = () =>
+      setMessages((prev) =>
+        prev.some((m) => m.expiresAt && Date.parse(m.expiresAt) <= Date.now())
+          ? prev.filter((m) => !m.expiresAt || Date.parse(m.expiresAt) > Date.now())
+          : prev,
+      );
+    const t = setInterval(dropExpired, 30_000);
+    return () => clearInterval(t);
+  }, []);
   const peerRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
@@ -5796,16 +6393,7 @@ export default function App() {
     if (!isInBackground && isActiveChat) return;
 
     const chatName = chatsRef.current.find((c) => c.id === payload.chatId)?.name || payload.sender;
-    const preview =
-      payload.type === "image"
-        ? "📷 Foto"
-        : payload.type === "video"
-          ? "📹 Vídeo"
-          : payload.type === "audio"
-            ? "🎵 Áudio"
-            : payload.type === "location"
-              ? "📍 Localização"
-              : payload.content;
+    const preview = messagePreviewText(payload);
 
     playAlert("message");
 
@@ -5999,16 +6587,7 @@ export default function App() {
                 c.id === payload.chatId
                   ? {
                       ...c,
-                      last_message:
-                        payload.type === "image"
-                          ? "📷 Foto"
-                          : payload.type === "video"
-                            ? "📹 Vídeo"
-                            : payload.type === "audio"
-                              ? "🎵 Áudio"
-                              : payload.type === "location"
-                                ? "📍 Localização"
-                                : payload.content,
+                      last_message: messagePreviewText(payload),
                       last_timestamp: payload.timestamp,
                       unreadCount:
                         payload.sender !== currentUser.username &&
@@ -6096,9 +6675,46 @@ export default function App() {
             }),
           );
         } else if (message.type === "delete_message") {
-          const { messageId } = message.payload;
+          const { messageId, chatId, lastMessage } = message.payload;
           setMessages((prev) =>
-            prev.map((m) => (m.id === messageId ? { ...m, isDeleted: true } : m)),
+            prev
+              .map((m) => (m.id === messageId ? { ...m, isDeleted: true } : m))
+              // Efêmera vencida: some da UI em vez de virar "mensagem apagada".
+              .filter((m) => !(m.id === messageId && m.expiresAt)),
+          );
+          // O servidor recalculou o preview da conversa (apagada pode ser a
+          // última): aplica na lista senão fica texto velho até o refresh.
+          if (typeof lastMessage === "string") {
+            setChats((prev) =>
+              prev.map((c) =>
+                c.id === chatId
+                  ? {
+                      ...c,
+                      last_message:
+                        lastMessage ||
+                        (c.id === "gemini"
+                          ? "Converse com a IA"
+                          : c.type === "group"
+                            ? "Grupo criado"
+                            : "Inicie uma conversa"),
+                    }
+                  : c,
+              ),
+            );
+          }
+        } else if (message.type === "poll_updated") {
+          const { messageId, votes, votedBy, choice } = message.payload;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    votes,
+                    // O próprio voto vem em broadcast também (outra aba/dispositivo).
+                    myVote: votedBy === currentUser.username ? choice : m.myVote,
+                  }
+                : m,
+            ),
           );
         } else if (message.type === "message_edited") {
           const { messageId, content, editedAt } = message.payload;
@@ -6471,9 +7087,10 @@ export default function App() {
 
   const sendMessage = async (
     content: string,
-    type: "text" | "image" | "audio" | "location" | "video" = "text",
+    type: "text" | "image" | "audio" | "location" | "video" | "poll" = "text",
     mediaUrl?: string,
     replyToId?: number,
+    ephemeral = false,
   ) => {
     if (!socket || !activeChatId || !currentUser) return;
 
@@ -6492,6 +7109,8 @@ export default function App() {
           type,
           mediaUrl,
           replyToId,
+          // Só sai no payload quando marcado: o servidor ignora o resto.
+          ...(ephemeral ? { ephemeral: true } : {}),
         },
       };
       socket.send(JSON.stringify(msg));
@@ -6501,85 +7120,22 @@ export default function App() {
       return;
     }
 
-    // If it's the Gemini chat, trigger a response
-    if (activeChatId === "gemini") {
-      // Gemini receives the message instantly
-      socket.send(
-        JSON.stringify({
-          type: "messages_delivered",
-          payload: { chatId: "gemini", userId: "Gemini" },
-        }),
-      );
+    // Chat IA: a resposta agora vem do servidor (evento chat_message com
+    // sender "Gemini") — nada é chamado do bundle do client.
+  };
 
-      // Gemini reads the message instantly
-      socket.send(
-        JSON.stringify({
-          type: "messages_read",
-          payload: { chatId: "gemini", userId: "Gemini" },
-        }),
-      );
-
-      // Show typing indicator
-      socket.send(
-        JSON.stringify({
-          type: "user_typing",
-          payload: { chatId: "gemini", isTyping: true },
-        }),
-      );
-
-      try {
-        const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-
-        let contents;
-        if (type === "image" && mediaUrl) {
-          // For images, we need to fetch the image and convert to base64 for Gemini
-          const response = await fetch(mediaUrl);
-          const blob = await response.blob();
-          const base64 = await new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onloadend = () => resolve((reader.result as string).split(",")[1]);
-            reader.readAsDataURL(blob);
-          });
-
-          contents = {
-            parts: [
-              { text: content || "Describe this image" },
-              { inlineData: { mimeType: blob.type, data: base64 } },
-            ],
-          };
-        } else {
-          contents = content;
-        }
-
-        const response = await ai.models.generateContent({
-          model: "gemini-3-flash-preview",
-          contents: contents,
-          config: {
-            systemInstruction:
-              "You are Gemini, a helpful assistant in a WhatsApp-style chat app. Keep your responses concise, friendly, and use emojis occasionally.",
-          },
-        });
-
-        const geminiMsg = {
-          type: "chat_message",
-          payload: {
-            sender: "Gemini",
-            content: response.text || "I'm sorry, I couldn't process that.",
-            chatId: "gemini",
-          },
-        };
-        socket.send(JSON.stringify(geminiMsg));
-      } catch (err) {
-        console.error("Gemini Error:", err);
-      } finally {
-        socket.send(
-          JSON.stringify({
-            type: "user_typing",
-            payload: { chatId: "gemini", isTyping: false },
-          }),
-        );
-      }
-    }
+  // Enquete: o servidor faz upsert (trocar de opção é permitido) e reemite
+  // `poll_updated` com os totais para todos os participantes.
+  const handlePollVote = (messageId: number, choice: number) => {
+    if (!socket || !activeChatId) return;
+    const msg = messages.find((m) => m.id === messageId);
+    if (!msg || msg.type !== "poll" || msg.isDeleted) return;
+    socket.send(
+      JSON.stringify({
+        type: "poll_vote",
+        payload: { messageId, choice, chatId: activeChatId },
+      }),
+    );
   };
 
   const handleForwardMessage = (targetChatId: string, messageIds: number[]) => {
@@ -6694,6 +7250,13 @@ export default function App() {
 
   const handleDeleteChat = () => {
     if (socket && activeChatId) {
+      // Chat da IA é permanente: o servidor converte "apagar" em limpeza de
+      // histórico e responde `clear_chat`, que já atualiza a lista. Remover a
+      // entrada aqui faria ela sumir até o próximo refresh.
+      if (activeChatId === "gemini") {
+        socket.send(JSON.stringify({ type: "delete_chat", payload: { chatId: activeChatId } }));
+        return;
+      }
       socket.send(
         JSON.stringify({
           type: "delete_chat",
@@ -7357,6 +7920,7 @@ export default function App() {
               onPinMessage={handlePinMessage}
               onTyping={handleTyping}
               onReaction={handleReaction}
+              onPollVote={handlePollVote}
               chats={chats}
               onForwardMessage={handleForwardMessage}
               onClearChat={handleClearChat}

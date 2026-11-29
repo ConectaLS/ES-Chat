@@ -544,6 +544,120 @@ const main = async () => {
     JSON.stringify(ev && ev.payload.participants),
   );
 
+  // F6. enquete: mensagem do tipo poll chega e o voto propaga poll_updated
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: {
+        chatId: msgGroupId,
+        type: "poll",
+        content: JSON.stringify({ q: "Prefere café?", opts: ["Sim", "Não"] }),
+      },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  const pollId = ev?.payload?.id;
+  check(
+    "F6: poll entregue com votes []",
+    !!ev &&
+      ev.payload.type === "poll" &&
+      Array.isArray(ev.payload.votes) &&
+      ev.payload.votes.length === 0,
+    JSON.stringify(ev && ev.payload),
+  );
+
+  memberWs.events.length = 0;
+  adminWs.events.length = 0;
+  adminWs.ws.send(JSON.stringify({ type: "poll_vote", payload: { messageId: pollId, choice: 1 } }));
+  ev = await waitFor(memberWs.events, "poll_updated");
+  check(
+    "F6: poll_updated chega com o voto contado",
+    !!ev &&
+      ev.payload.messageId === pollId &&
+      ev.payload.votedBy === admin &&
+      Array.isArray(ev.payload.votes) &&
+      ev.payload.votes.some((v) => v.choice === 1 && v.count === 1),
+    JSON.stringify(ev && ev.payload),
+  );
+
+  // voto fora da faixa de opções é ignorado
+  memberWs.events.length = 0;
+  adminWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({ type: "poll_vote", payload: { messageId: pollId, choice: 99 } }),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  check(
+    "F6: poll_vote fora do intervalo é ignorado",
+    !adminWs.events.find((e) => e.type === "poll_updated"),
+    JSON.stringify(adminWs.events.map((e) => e.type)),
+  );
+
+  // enquete malformada é recusada (não vira chat_message)
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, type: "poll", content: "não é json" },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  check(
+    "F6: poll malformada é recusada",
+    !memberWs.events.find((e) => e.type === "chat_message"),
+    JSON.stringify(memberWs.events.map((e) => e.type)),
+  );
+
+  // F6. mensagem efêmera nasce com expiresAt
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, content: "some daqui a 24h", type: "text", ephemeral: true },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  check(
+    "F6: efêmera entregue com expiresAt futuro",
+    !!ev &&
+      typeof ev.payload.expiresAt === "string" &&
+      Date.parse(ev.payload.expiresAt) > Date.now(),
+    JSON.stringify(ev && ev.payload && ev.payload.expiresAt),
+  );
+
+  // F6. apagar o chat da IA limpa o histórico e não quebra a participação
+  memberWs.events.length = 0;
+  memberWs.ws.send(JSON.stringify({ type: "delete_chat", payload: { chatId: "gemini" } }));
+  ev = await waitFor(memberWs.events, "clear_chat");
+  check(
+    "F6: delete_chat no gemini responde clear_chat (não delete_chat)",
+    !!ev && ev.payload.chatId === "gemini",
+    JSON.stringify(ev && ev.payload),
+  );
+
+  memberWs.events.length = 0;
+  memberWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: "gemini", content: "continuo podendo falar com a IA", type: "text" },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  check(
+    "F6: mensagens no gemini seguem funcionando após apagar",
+    !!ev && ev.payload.chatId === "gemini" && ev.payload.sender === member,
+    JSON.stringify(ev && ev.payload),
+  );
+  // O reply do bot (sem chave vem o aviso) entra no chat compartilhado: guarda
+  // o id para apagar junto na limpeza e não sujar o histórico real.
+  const f6AiReply = await waitFor(
+    memberWs.events.filter((e) => e.type === "chat_message" && e.payload?.sender === "Gemini"),
+    "chat_message",
+    6000,
+  );
+  const f6AiReplyId = f6AiReply?.payload?.id;
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });
@@ -558,6 +672,16 @@ const main = async () => {
     const db = new Database("chat.db");
     const testUsers = [...users, `ws_new_${suffix}`];
     const inC = testUsers.map(() => "?").join(",");
+    if (f6AiReplyId) {
+      db.prepare("DELETE FROM reactions WHERE message_id = ?").run(f6AiReplyId);
+      db.prepare("DELETE FROM message_reads WHERE message_id = ?").run(f6AiReplyId);
+      db.prepare("DELETE FROM messages WHERE id = ?").run(f6AiReplyId);
+    }
+    db.prepare(`DELETE FROM quick_replies WHERE username IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM chat_clears WHERE username IN (${inC})`).run(...testUsers);
+    db.prepare(
+      `DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE sender IN (${inC}))`,
+    ).run(...testUsers);
     db.prepare(`DELETE FROM reactions WHERE user_id IN (${inC})`).run(...testUsers);
     db.prepare(
       `DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE sender IN (${inC}))`,

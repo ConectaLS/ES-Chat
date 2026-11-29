@@ -675,6 +675,154 @@ const main = async () => {
     check("F5: status de texto apagado", f5Del.status === 200, String(f5Del.status));
   }
 
+  // --- F6: chat IA, respostas rápidas, enquete e efêmeras -------------------
+  const f6Chats = await req("/api/chats", { token: tokens[member] });
+  const f6Ai = (f6Chats.data || []).find((c) => c.id === "gemini");
+  check(
+    "F6: chat IA na lista (dm, online, sem duplicar como grupo)",
+    !!f6Ai && f6Ai.type === "dm" && f6Ai.isOnline === true,
+    JSON.stringify(f6Ai && { type: f6Ai.type, isOnline: f6Ai.isOnline }),
+  );
+  check(
+    "F6: chat IA não aparece duas vezes",
+    (f6Chats.data || []).filter((c) => c.id === "gemini").length === 1,
+    String((f6Chats.data || []).filter((c) => c.id === "gemini").length),
+  );
+
+  const f6AiMsgs = await req("/api/messages/gemini", { token: tokens[member] });
+  check(
+    "F6: GET /api/messages/gemini => 200 (é participante)",
+    f6AiMsgs.status === 200 && Array.isArray(f6AiMsgs.data),
+    String(f6AiMsgs.status),
+  );
+
+  // Respostas rápidas: CRUD completo + limites.
+  const f6QrBad = await req("/api/quick-replies", {
+    method: "POST",
+    token: tokens[member],
+    body: { shortcut: "sem-barra", text: "oi" },
+  });
+  check("F6: atalho sem / => 400", f6QrBad.status === 400, String(f6QrBad.status));
+
+  const f6QrEmpty = await req("/api/quick-replies", {
+    method: "POST",
+    token: tokens[member],
+    body: { shortcut: "/vazio", text: "   " },
+  });
+  check("F6: texto vazio => 400", f6QrEmpty.status === 400, String(f6QrEmpty.status));
+
+  const f6Qr1 = await req("/api/quick-replies", {
+    method: "POST",
+    token: tokens[member],
+    body: { shortcut: "/abracos", text: "Um abraço!" },
+  });
+  check(
+    "F6: criar resposta rápida",
+    f6Qr1.status === 200 && f6Qr1.data.success === true,
+    JSON.stringify(f6Qr1.data),
+  );
+
+  const f6QrDup = await req("/api/quick-replies", {
+    method: "POST",
+    token: tokens[member],
+    body: { shortcut: "/abracos", text: "Outro texto" },
+  });
+  check("F6: atalho duplicado => 409", f6QrDup.status === 409, String(f6QrDup.status));
+
+  const f6QrList = await req("/api/quick-replies", { token: tokens[member] });
+  check(
+    "F6: listagem devolve o atalho criado",
+    f6QrList.status === 200 &&
+      (f6QrList.data || []).some((q) => q.shortcut === "/abracos" && q.text === "Um abraço!"),
+    JSON.stringify(f6QrList.data),
+  );
+
+  const f6QrOther = await req("/api/quick-replies", { token: tokens[admin] });
+  check(
+    "F6: atalhos são por usuário",
+    !(f6QrOther.data || []).some((q) => q.shortcut === "/abracos"),
+    JSON.stringify(f6QrOther.data),
+  );
+
+  const f6QrDelNaN = await req("/api/quick-replies/abc", {
+    method: "DELETE",
+    token: tokens[member],
+  });
+  check(
+    "F6: DELETE id não-numérico => 404 (não 500)",
+    f6QrDelNaN.status === 404,
+    String(f6QrDelNaN.status),
+  );
+
+  const f6QrDelForeign = await req(`/api/quick-replies/${f6Qr1.data?.id || 0}`, {
+    method: "DELETE",
+    token: tokens[admin],
+  });
+  check(
+    "F6: não apaga resposta rápida de outro => 404",
+    f6QrDelForeign.status === 404,
+    String(f6QrDelForeign.status),
+  );
+
+  const f6QrDel = await req(`/api/quick-replies/${f6Qr1.data?.id || 0}`, {
+    method: "DELETE",
+    token: tokens[member],
+  });
+  check("F6: apagar resposta rápida", f6QrDel.status === 200, String(f6QrDel.status));
+
+  // GIFs exigem autenticação.
+  const f6GifsNoAuth = await req("/api/gifs?q=cat");
+  check("F6: /api/gifs sem token => 401", f6GifsNoAuth.status === 401, String(f6GifsNoAuth.status));
+
+  // Efêmera: mensagem vencida não aparece no histórico.
+  try {
+    const { default: Database } = await import("better-sqlite3");
+    const f6db = new Database("chat.db");
+    const f6Info = f6db
+      .prepare(
+        "INSERT INTO messages (sender, content, chat_id, type, timestamp, expires_at) VALUES (?, ?, 'gemini', 'text', ?, ?)",
+      )
+      .run(
+        member,
+        "efemera-que-ja-venceu",
+        new Date(Date.now() - 7200000).toISOString(),
+        new Date(Date.now() - 3600000).toISOString(),
+      );
+    const f6Id = Number(f6Info.lastInsertRowid);
+    const f6Alive = f6db
+      .prepare(
+        "INSERT INTO messages (sender, content, chat_id, type, timestamp, expires_at) VALUES (?, ?, 'gemini', 'text', ?, ?)",
+      )
+      .run(
+        member,
+        "efemera-viva",
+        new Date().toISOString(),
+        new Date(Date.now() + 3600000).toISOString(),
+      );
+    const f6AliveId = Number(f6Alive.lastInsertRowid);
+
+    const f6Hist = await req("/api/messages/gemini", { token: tokens[member] });
+    const f6Contents = (f6Hist.data || []).map((m) => m.content);
+    check(
+      "F6: efêmera vencida fora do histórico",
+      !f6Contents.includes("efemera-que-ja-venceu"),
+      JSON.stringify(f6Contents.slice(-4)),
+    );
+    const f6AliveMsg = (f6Hist.data || []).find((m) => m.id === f6AliveId);
+    check(
+      "F6: efêmera viva aparece com expiresAt",
+      !!f6AliveMsg && typeof f6AliveMsg.expiresAt === "string",
+      JSON.stringify(f6AliveMsg && f6AliveMsg.expiresAt),
+    );
+
+    f6db.prepare("DELETE FROM poll_votes WHERE message_id IN (?, ?)").run(f6Id, f6AliveId);
+    f6db.prepare("DELETE FROM reactions WHERE message_id IN (?, ?)").run(f6Id, f6AliveId);
+    f6db.prepare("DELETE FROM messages WHERE id IN (?, ?)").run(f6Id, f6AliveId);
+    f6db.close();
+  } catch (err) {
+    check("F6: teste de efêmeras", false, err.message);
+  }
+
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
 
   // Limpa os usuários criados pela suíte: o banco fica só com contas reais.
@@ -684,11 +832,16 @@ const main = async () => {
     const testUsers = [...users, phoneUser];
     const inC = testUsers.map(() => "?").join(",");
     db.prepare(`DELETE FROM reactions WHERE user_id IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM quick_replies WHERE username IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM chat_clears WHERE username IN (${inC})`).run(...testUsers);
     db.prepare(
       `DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE sender IN (${inC}))`,
     ).run(...testUsers);
     db.prepare(
       `DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE sender IN (${inC}))`,
+    ).run(...testUsers);
+    db.prepare(
+      `DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE sender IN (${inC}))`,
     ).run(...testUsers);
     db.prepare(`DELETE FROM messages WHERE sender IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM message_reads WHERE username IN (${inC})`).run(...testUsers);
