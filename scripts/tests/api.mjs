@@ -559,6 +559,122 @@ const main = async () => {
   const afterDel = await req(`/api/groups/${f3Id}/members`, { token: tokens[admin] });
   check("F3: grupo excluído => 403", afterDel.status === 403, String(afterDel.status));
 
+  // --- Fase 5: perfil (capa/dob), privacidade, senha e status de texto ----
+  const f5Put = await req("/api/user", {
+    method: "PUT",
+    token: tokens[admin],
+    body: {
+      cover: "https://example.com/capa.png",
+      dob: "1995-07-20",
+      hideLastSeen: true,
+      hideOnline: true,
+    },
+  });
+  check(
+    "F5: PUT /api/user salva capa/dob/privacidade",
+    f5Put.status === 200 &&
+      f5Put.data.cover === "https://example.com/capa.png" &&
+      f5Put.data.dob === "1995-07-20" &&
+      f5Put.data.hideLastSeen === true &&
+      f5Put.data.hideOnline === true,
+    JSON.stringify({
+      cover: f5Put.data?.cover,
+      dob: f5Put.data?.dob,
+      hideLastSeen: f5Put.data?.hideLastSeen,
+    }),
+  );
+
+  const f5BadCover = await req("/api/user", {
+    method: "PUT",
+    token: tokens[admin],
+    body: { cover: "javascript:alert(1)" },
+  });
+  check("F5: capa javascript: => 400", f5BadCover.status === 400, String(f5BadCover.status));
+
+  const f5Me = await req("/api/me", { token: tokens[admin] });
+  check(
+    "F5: /api/me devolve capa e privacidade",
+    f5Me.status === 200 &&
+      f5Me.data.cover === "https://example.com/capa.png" &&
+      f5Me.data.hideLastSeen === true &&
+      f5Me.data.hideOnline === true,
+    JSON.stringify({ cover: f5Me.data?.cover }),
+  );
+
+  const f5Profile = await req(`/api/user/${admin}`, { token: tokens[member] });
+  check(
+    "F5: perfil alheio oculta lastSeen (privacidade)",
+    f5Profile.status === 200 && f5Profile.data.lastSeen === null,
+    JSON.stringify({ lastSeen: f5Profile.data?.lastSeen }),
+  );
+
+  const f5PwBad = await req("/api/user/password", {
+    method: "POST",
+    token: tokens[admin],
+    body: { currentPassword: "errada", newPassword: "nova-senha-1" },
+  });
+  check(
+    "F5: troca de senha com atual errada => 401",
+    f5PwBad.status === 401,
+    String(f5PwBad.status),
+  );
+
+  const f5PwShort = await req("/api/user/password", {
+    method: "POST",
+    token: tokens[admin],
+    body: { currentPassword: "senha-teste-123", newPassword: "123" },
+  });
+  check("F5: nova senha curt => 400", f5PwShort.status === 400, String(f5PwShort.status));
+
+  const f5PwOk = await req("/api/user/password", {
+    method: "POST",
+    token: tokens[admin],
+    body: { currentPassword: "senha-teste-123", newPassword: "senha-nova-999" },
+  });
+  check(
+    "F5: troca de senha ok",
+    f5PwOk.status === 200 && f5PwOk.data.success === true,
+    String(f5PwOk.status),
+  );
+
+  const f5LoginNew = await req("/api/login", {
+    method: "POST",
+    body: { username: admin, password: "senha-nova-999" },
+  });
+  check("F5: login com a senha nova", f5LoginNew.status === 200, String(f5LoginNew.status));
+
+  const f5LoginOld = await req("/api/login", {
+    method: "POST",
+    body: { username: admin, password: "senha-teste-123" },
+  });
+  check("F5: senha antiga recusada", f5LoginOld.status === 401, String(f5LoginOld.status));
+
+  const f5Status = await req("/api/status", {
+    method: "POST",
+    token: tokens[admin],
+    body: { type: "text", caption: "status de texto f5" },
+  });
+  check(
+    "F5: status de texto criado",
+    f5Status.status === 200 && f5Status.data.status?.type === "text",
+    JSON.stringify(f5Status.data),
+  );
+
+  const f5StatusList = await req("/api/status", { token: tokens[admin] });
+  check(
+    "F5: status de texto aparece na lista",
+    (f5StatusList.data || []).some((s) => s.caption === "status de texto f5"),
+    String(f5StatusList.status),
+  );
+
+  if (f5Status.data?.status?.id) {
+    const f5Del = await req(`/api/status/${f5Status.data.status.id}`, {
+      method: "DELETE",
+      token: tokens[admin],
+    });
+    check("F5: status de texto apagado", f5Del.status === 200, String(f5Del.status));
+  }
+
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
 
   // Limpa os usuários criados pela suíte: o banco fica só com contas reais.

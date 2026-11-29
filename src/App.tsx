@@ -216,6 +216,7 @@ const ChatList = ({
   onAdminClick,
   onBroadcastClick,
   onCallsClick,
+  onTextStatus,
 }: {
   chats: Chat[];
   activeChatId: string | null;
@@ -235,11 +236,14 @@ const ChatList = ({
   onAdminClick: () => void;
   onBroadcastClick: () => void;
   onCallsClick: () => void;
+  onTextStatus: (caption: string) => void;
 }) => {
   const [searchQuery, setSearchQuery] = useState("");
   const statusFileInputRef = useRef<HTMLInputElement>(null);
   const [statusPreviewFile, setStatusPreviewFile] = useState<File | null>(null);
   const [statusCaption, setStatusCaption] = useState("");
+  const [showTextStatus, setShowTextStatus] = useState(false);
+  const [textStatus, setTextStatus] = useState("");
 
   const statusPreviewUrl = useMemo(
     () => (statusPreviewFile ? URL.createObjectURL(statusPreviewFile) : null),
@@ -401,6 +405,16 @@ const ChatList = ({
           </div>
           <span className="text-xs text-gray-500 font-medium">Meu Status</span>
         </div>
+        <button
+          className="flex flex-col items-center shrink-0 cursor-pointer"
+          title="Publicar status de texto"
+          onClick={() => setShowTextStatus(true)}
+        >
+          <div className="w-14 h-14 rounded-full border-2 border-dashed border-emerald-500 flex items-center justify-center mb-1 bg-emerald-50 dark:bg-emerald-950">
+            <span className="text-emerald-600 dark:text-emerald-400 font-bold text-lg">Aa</span>
+          </div>
+          <span className="text-xs text-gray-500 font-medium">Texto</span>
+        </button>
         {Object.entries(groupedStatuses).map(([username, userStatuses]) => (
           <div
             key={username}
@@ -488,6 +502,52 @@ const ChatList = ({
                   className="bg-emerald-500 text-white p-2.5 rounded-full hover:bg-emerald-600 transition-colors shadow-md"
                 >
                   <Send size={20} />
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Text Status Modal */}
+      <AnimatePresence>
+        {showTextStatus && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] bg-black/80 flex flex-col items-center justify-center p-4 backdrop-blur-sm"
+          >
+            <button
+              className="absolute top-4 right-4 text-white/70 hover:text-white p-2 rounded-full hover:bg-white/10 transition-colors"
+              onClick={() => {
+                setShowTextStatus(false);
+                setTextStatus("");
+              }}
+            >
+              <X size={32} />
+            </button>
+            <div className="w-full max-w-md bg-gradient-to-br from-emerald-600 via-teal-700 to-cyan-800 rounded-2xl shadow-2xl p-6 flex flex-col gap-4">
+              <textarea
+                value={textStatus}
+                onChange={(e) => setTextStatus(e.target.value.slice(0, 500))}
+                rows={5}
+                autoFocus
+                placeholder="Escreva seu status..."
+                className="w-full bg-white/15 border border-white/25 rounded-xl px-4 py-3 text-white placeholder-white/50 resize-none focus:outline-none focus:ring-2 focus:ring-white/40 text-lg"
+              />
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-white/60">{textStatus.length}/500</span>
+                <button
+                  disabled={!textStatus.trim()}
+                  onClick={() => {
+                    onTextStatus(textStatus.trim());
+                    setShowTextStatus(false);
+                    setTextStatus("");
+                  }}
+                  className="bg-white text-emerald-700 font-bold px-5 py-2 rounded-full hover:bg-emerald-50 transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2"
+                >
+                  <Send size={16} /> Publicar
                 </button>
               </div>
             </div>
@@ -3982,6 +4042,31 @@ const StatusViewer = ({
       </div>
 
       <div className="flex-1 flex items-center justify-center relative overflow-hidden bg-black">
+        {/* Navegação: toque à esquerda volta, à direita avança (estilo stories). */}
+        <button
+          aria-label="Status anterior"
+          className="absolute left-0 top-0 h-full w-1/3 z-10 cursor-default"
+          onClick={() => {
+            if (currentIndex > 0) {
+              if (progressRef.current) clearInterval(progressRef.current);
+              if (timerRef.current) clearTimeout(timerRef.current);
+              setCurrentIndex(currentIndex - 1);
+            }
+          }}
+        />
+        <button
+          aria-label="Próximo status"
+          className="absolute right-0 top-0 h-full w-2/3 z-10 cursor-default"
+          onClick={() => {
+            if (progressRef.current) clearInterval(progressRef.current);
+            if (timerRef.current) clearTimeout(timerRef.current);
+            if (currentIndex < localStatuses.length - 1) {
+              setCurrentIndex(currentIndex + 1);
+            } else {
+              onCloseRef.current();
+            }
+          }}
+        />
         <AnimatePresence mode="wait">
           <motion.div
             key={currentIndex}
@@ -4795,37 +4880,55 @@ const UserProfileModal = ({
 }) => {
   const [bio, setBio] = useState(currentUser?.bio || "");
   const [avatar, setAvatar] = useState(currentUser?.avatar || "");
+  const [cover, setCover] = useState(currentUser?.cover || "");
   const [phone, setPhone] = useState(currentUser?.phone || "");
+  const [dob, setDob] = useState(currentUser?.dob || "");
+  const [hideLastSeen, setHideLastSeen] = useState(!!currentUser?.hideLastSeen);
+  const [hideOnline, setHideOnline] = useState(!!currentUser?.hideOnline);
   const [isLoading, setIsLoading] = useState(false);
+  const [pwCurrent, setPwCurrent] = useState("");
+  const [pwNew, setPwNew] = useState("");
+  const [pwConfirm, setPwConfirm] = useState("");
+  const [pwMessage, setPwMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [pwBusy, setPwBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const coverInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (isOpen && currentUser) {
       setBio(currentUser.bio || "");
       setAvatar(currentUser.avatar || "");
+      setCover(currentUser.cover || "");
       setPhone(currentUser.phone || "");
+      setDob(currentUser.dob || "");
+      setHideLastSeen(!!currentUser.hideLastSeen);
+      setHideOnline(!!currentUser.hideOnline);
+      setPwCurrent("");
+      setPwNew("");
+      setPwConfirm("");
+      setPwMessage(null);
     }
   }, [isOpen, currentUser]);
 
-  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    setUrl: (u: string) => void,
+  ) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     const formData = new FormData();
     formData.append("file", file);
 
-    try {
-      const res = await apiFetch("/api/upload", {
-        method: "POST",
-        body: formData,
-      });
-      const data = await res.json();
-      if (data.url) {
-        setAvatar(data.url);
-      }
-    } catch (err) {
-      console.error("Failed to upload avatar", err);
-    }
+    apiFetch("/api/upload", {
+      method: "POST",
+      body: formData,
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.url) setUrl(data.url);
+      })
+      .catch((err) => console.error("Failed to upload", err));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -4839,7 +4942,11 @@ const UserProfileModal = ({
           username: currentUser.username,
           bio,
           avatar,
+          cover,
           phone,
+          dob: dob || null,
+          hideLastSeen,
+          hideOnline,
         }),
       });
 
@@ -4855,89 +4962,264 @@ const UserProfileModal = ({
     }
   };
 
+  const handlePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (pwNew !== pwConfirm) {
+      setPwMessage({ ok: false, text: "As senhas novas não conferem." });
+      return;
+    }
+    setPwBusy(true);
+    setPwMessage(null);
+    try {
+      const res = await apiFetch("/api/user/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword: pwCurrent, newPassword: pwNew }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setPwMessage({ ok: true, text: "Senha alterada com sucesso!" });
+        setPwCurrent("");
+        setPwNew("");
+        setPwConfirm("");
+      } else {
+        setPwMessage({ ok: false, text: data.error || "Falha ao alterar a senha" });
+      }
+    } catch {
+      setPwMessage({ ok: false, text: "Falha de conexão" });
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
   if (!isOpen) return null;
+
+  const toggleCls =
+    "w-11 h-6 rounded-full transition-colors relative shrink-0 cursor-pointer disabled:opacity-50";
+  const knobCls =
+    "absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full transition-transform shadow";
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-2xl w-full max-w-md overflow-hidden shadow-2xl">
-        <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
-          <h2 className="font-bold text-gray-800">Meu Perfil</h2>
+      <div className="bg-white dark:bg-gray-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl max-h-[92vh] flex flex-col">
+        <div className="p-4 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center bg-gray-50 dark:bg-gray-900">
+          <h2 className="font-bold text-gray-800 dark:text-gray-100">Meu Perfil</h2>
           <button onClick={onClose} className="text-gray-500 hover:text-gray-700">
             <X size={20} />
           </button>
         </div>
-        <form onSubmit={handleSubmit} className="p-4 space-y-4">
-          <div className="flex flex-col items-center">
-            <div
-              className="w-24 h-24 rounded-full bg-gray-200 flex items-center justify-center overflow-hidden relative cursor-pointer group"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              {avatar ? (
-                <img src={avatar} className="w-full h-full object-cover" />
-              ) : (
-                <User size={40} className="text-gray-400" />
-              )}
-              <div className="absolute inset-0 bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                <Camera size={24} className="text-white" />
+        <div className="overflow-y-auto custom-scrollbar">
+          {/* Capa */}
+          <div
+            className="relative h-28 bg-emerald-100 dark:bg-emerald-950 cursor-pointer group overflow-hidden"
+            onClick={() => coverInputRef.current?.click()}
+          >
+            {cover ? (
+              <img
+                src={cover}
+                className="w-full h-full object-cover"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <div className="w-full h-full flex items-center justify-center text-emerald-500 text-sm">
+                Adicionar capa
               </div>
+            )}
+            <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+              <Camera size={22} className="text-white" />
             </div>
             <input
               type="file"
-              ref={fileInputRef}
+              ref={coverInputRef}
               className="hidden"
               accept="image/*"
-              onChange={handleAvatarUpload}
+              onChange={(e) => handleFileUpload(e, setCover)}
             />
-            <p className="text-xs text-gray-500 mt-2">Clique para alterar a foto</p>
           </div>
-          <div>
-            <label className="block text-sm font-semibold text-gray-700 mb-1.5">
-              Nome de Usuário
-            </label>
+
+          <form onSubmit={handleSubmit} className="p-4 space-y-4">
+            <div className="flex flex-col items-center -mt-14 relative z-10">
+              <div
+                className="w-24 h-24 rounded-full bg-gray-200 dark:bg-gray-700 flex items-center justify-center overflow-hidden relative cursor-pointer group ring-4 ring-white dark:ring-gray-800"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                {avatar ? (
+                  <img src={avatar} className="w-full h-full object-cover" />
+                ) : (
+                  <User size={40} className="text-gray-400" />
+                )}
+                <div className="absolute inset-0 bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                  <Camera size={24} className="text-white" />
+                </div>
+              </div>
+              <input
+                type="file"
+                ref={fileInputRef}
+                className="hidden"
+                accept="image/*"
+                onChange={(e) => handleFileUpload(e, setAvatar)}
+              />
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
+                Clique para alterar a foto
+              </p>
+            </div>
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
+                Nome de Usuário
+              </label>
+              <input
+                type="text"
+                value={currentUser?.username || ""}
+                disabled
+                className="w-full border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 bg-gray-100 dark:bg-gray-900 text-gray-500 dark:text-gray-400 cursor-not-allowed"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
+                Recado (Status)
+              </label>
+              <input
+                type="text"
+                value={bio}
+                onChange={(e) => setBio(e.target.value)}
+                maxLength={200}
+                className="w-full border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 dark:bg-gray-900 focus:bg-white dark:focus:bg-gray-900 dark:text-gray-100"
+                placeholder="Disponível"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
+                Data de nascimento
+              </label>
+              <input
+                type="date"
+                value={dob}
+                onChange={(e) => setDob(e.target.value)}
+                className="w-full border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
+                Telefone <span className="font-normal text-gray-400">(opcional)</span>
+              </label>
+              <input
+                type="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                className="w-full border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
+                placeholder="(11) 99999-0000"
+              />
+              <p className="text-xs text-gray-400 mt-1">
+                Quem salvar este número nos contatos te encontra por aqui.
+              </p>
+            </div>
+
+            {/* Privacidade */}
+            <div className="border-t border-gray-100 dark:border-gray-700 pt-4 space-y-3">
+              <h3 className="text-sm font-bold text-gray-700 dark:text-gray-300">Privacidade</h3>
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <span className="text-sm text-gray-600 dark:text-gray-300">
+                  Ocultar meu último visto
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={hideLastSeen}
+                  onClick={() => setHideLastSeen((v) => !v)}
+                  className={cn(
+                    toggleCls,
+                    hideLastSeen ? "bg-emerald-500" : "bg-gray-300 dark:bg-gray-600",
+                  )}
+                >
+                  <span
+                    className={cn(knobCls, hideLastSeen && "translate-x-5")}
+                    style={{ transform: hideLastSeen ? "translateX(20px)" : undefined }}
+                  />
+                </button>
+              </label>
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <span className="text-sm text-gray-600 dark:text-gray-300">
+                  Ocultar meu status online
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={hideOnline}
+                  onClick={() => setHideOnline((v) => !v)}
+                  className={cn(
+                    toggleCls,
+                    hideOnline ? "bg-emerald-500" : "bg-gray-300 dark:bg-gray-600",
+                  )}
+                >
+                  <span
+                    className={cn(knobCls, hideOnline && "translate-x-5")}
+                    style={{ transform: hideOnline ? "translateX(20px)" : undefined }}
+                  />
+                </button>
+              </label>
+            </div>
+
+            <div className="pt-1">
+              <button
+                type="submit"
+                disabled={isLoading}
+                className="w-full bg-emerald-500 text-white py-2.5 rounded-xl font-bold hover:bg-emerald-600 active:scale-[0.98] transition-all shadow-md shadow-emerald-200 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isLoading ? "Salvando..." : "Salvar Alterações"}
+              </button>
+            </div>
+          </form>
+
+          {/* Troca de senha */}
+          <form onSubmit={handlePassword} className="p-4 pt-0 space-y-3">
+            <h3 className="text-sm font-bold text-gray-700 dark:text-gray-300 border-t border-gray-100 dark:border-gray-700 pt-4">
+              Alterar senha
+            </h3>
             <input
-              type="text"
-              value={currentUser?.username || ""}
-              disabled
-              className="w-full border border-gray-200 rounded-xl px-4 py-2 bg-gray-100 text-gray-500 cursor-not-allowed"
+              type="password"
+              value={pwCurrent}
+              onChange={(e) => setPwCurrent(e.target.value)}
+              required
+              autoComplete="current-password"
+              className="w-full border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
+              placeholder="Senha atual"
             />
-          </div>
-          <div>
-            <label className="block text-sm font-semibold text-gray-700 mb-1.5">
-              Recado (Status)
-            </label>
-            <input
-              type="text"
-              value={bio}
-              onChange={(e) => setBio(e.target.value)}
-              className="w-full border border-gray-200 rounded-xl px-4 py-2 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white"
-              placeholder="Disponível"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-semibold text-gray-700 mb-1.5">
-              Telefone <span className="font-normal text-gray-400">(opcional)</span>
-            </label>
-            <input
-              type="tel"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              className="w-full border border-gray-200 rounded-xl px-4 py-2 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white"
-              placeholder="(11) 99999-0000"
-            />
-            <p className="text-xs text-gray-400 mt-1">
-              Quem salvar este número nos contatos te encontra por aqui.
-            </p>
-          </div>
-          <div className="pt-2">
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={pwNew}
+                onChange={(e) => setPwNew(e.target.value)}
+                required
+                minLength={4}
+                autoComplete="new-password"
+                className="flex-1 min-w-0 border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
+                placeholder="Nova senha"
+              />
+              <input
+                type="password"
+                value={pwConfirm}
+                onChange={(e) => setPwConfirm(e.target.value)}
+                required
+                minLength={4}
+                autoComplete="new-password"
+                className="flex-1 min-w-0 border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
+                placeholder="Repita a nova senha"
+              />
+            </div>
+            {pwMessage && (
+              <p className={cn("text-xs", pwMessage.ok ? "text-emerald-600" : "text-red-500")}>
+                {pwMessage.text}
+              </p>
+            )}
             <button
               type="submit"
-              disabled={isLoading}
-              className="w-full bg-emerald-500 text-white py-2.5 rounded-xl font-bold hover:bg-emerald-600 active:scale-[0.98] transition-all shadow-md shadow-emerald-200 disabled:opacity-50 disabled:cursor-not-allowed"
+              disabled={pwBusy}
+              className="w-full border border-emerald-500 text-emerald-600 dark:text-emerald-400 py-2.5 rounded-xl font-bold hover:bg-emerald-50 dark:hover:bg-emerald-950 transition-all disabled:opacity-50"
             >
-              {isLoading ? "Salvando..." : "Salvar Alterações"}
+              {pwBusy ? "Alterando..." : "Alterar senha"}
             </button>
-          </div>
-        </form>
+          </form>
+        </div>
       </div>
     </div>
   );
@@ -5605,6 +5887,22 @@ export default function App() {
       fetchStatuses();
     } catch (err) {
       console.error("Failed to upload status", err);
+      alert("Não foi possível publicar o status. Tente novamente.");
+    }
+  };
+
+  // Status de texto: sem upload, só o caption vai para o servidor.
+  const handleTextStatus = async (caption: string) => {
+    try {
+      const res = await apiFetch("/api/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "text", caption }),
+      });
+      if (!res.ok) throw new Error("Falha ao publicar o status");
+      fetchStatuses();
+    } catch (err) {
+      console.error("Failed to post text status", err);
       alert("Não foi possível publicar o status. Tente novamente.");
     }
   };
@@ -7036,6 +7334,7 @@ export default function App() {
               onAdminClick={() => setIsAdminPanelOpen(true)}
               onBroadcastClick={() => setIsBroadcastOpen(true)}
               onCallsClick={() => setIsCallsOpen(true)}
+              onTextStatus={handleTextStatus}
             />
           </div>
 

@@ -249,6 +249,9 @@ addColumn("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'");
 addColumn("ALTER TABLE users ADD COLUMN banned INTEGER DEFAULT 0");
 // Telefone usado para casar contatos salvos com contas registradas.
 addColumn("ALTER TABLE users ADD COLUMN phone TEXT");
+addColumn("ALTER TABLE users ADD COLUMN cover TEXT");
+addColumn("ALTER TABLE users ADD COLUMN hide_last_seen INTEGER DEFAULT 0");
+addColumn("ALTER TABLE users ADD COLUMN hide_online INTEGER DEFAULT 0");
 // Fase 3: descrição, link de convite e "só admins enviam" no grupo.
 addColumn("ALTER TABLE chats ADD COLUMN about TEXT");
 addColumn("ALTER TABLE chats ADD COLUMN invite_code TEXT");
@@ -366,7 +369,7 @@ function groupMembers(chatId: string): any[] {
   return db
     .prepare(
       `
-      SELECT cm.username, cm.is_admin, u.avatar, u.is_online, u.last_seen
+      SELECT cm.username, cm.is_admin, u.avatar, u.is_online, u.last_seen, u.hide_online, u.hide_last_seen
       FROM chat_members cm
       LEFT JOIN users u ON u.username = cm.username
       WHERE cm.chat_id = ?
@@ -378,8 +381,8 @@ function groupMembers(chatId: string): any[] {
       username: row.username,
       isAdmin: !!row.is_admin,
       avatar: row.avatar || null,
-      isOnline: !!row.is_online,
-      lastSeen: row.last_seen || null,
+      isOnline: row.hide_online ? false : !!row.is_online,
+      lastSeen: row.hide_last_seen ? null : row.last_seen || null,
     }));
 }
 
@@ -487,7 +490,7 @@ const requireAuth: express.RequestHandler = (req, res, next) => {
     const payload = jwt.verify(token, JWT_SECRET) as any;
     const user = db
       .prepare(
-        "SELECT id, username, avatar, bio, dob, phone, is_online, last_seen, role, banned FROM users WHERE username = ?",
+        "SELECT id, username, avatar, bio, dob, phone, cover, hide_last_seen, hide_online, is_online, last_seen, role, banned FROM users WHERE username = ?",
       )
       .get(payload.username) as any;
     if (!user) throw new Error("User not found");
@@ -757,6 +760,7 @@ async function startServer() {
         id: user.id,
         username: user.username,
         avatar: user.avatar,
+        cover: user.cover || null,
         bio: user.bio || "",
         dob: user.dob || null,
         role: user.role || "user",
@@ -772,10 +776,19 @@ async function startServer() {
   app.get("/api/users", (_req, res) => {
     const users = db
       .prepare(
-        "SELECT id, username, avatar, bio, is_online as isOnline, last_seen as lastSeen FROM users ORDER BY username COLLATE NOCASE",
+        "SELECT id, username, avatar, bio, is_online, last_seen, hide_online, hide_last_seen FROM users ORDER BY username COLLATE NOCASE",
       )
-      .all();
-    res.json(users);
+      .all() as any[];
+    res.json(
+      users.map((u) => ({
+        id: u.id,
+        username: u.username,
+        avatar: u.avatar,
+        bio: u.bio,
+        isOnline: u.hide_online ? false : !!u.is_online,
+        lastSeen: u.hide_last_seen ? null : u.last_seen,
+      })),
+    );
   });
 
   /* ------------------------------ Chamadas ------------------------------- */
@@ -903,7 +916,7 @@ async function startServer() {
   app.get("/api/user/:username", (req, res) => {
     const user = db
       .prepare(
-        "SELECT id, username, avatar, is_online, last_seen, bio, dob FROM users WHERE username = ?",
+        "SELECT id, username, avatar, is_online, last_seen, bio, dob, cover, hide_online, hide_last_seen FROM users WHERE username = ?",
       )
       .get(req.params.username) as any;
     if (!user) return res.status(404).json({ error: "Usuário não encontrado" });
@@ -911,20 +924,24 @@ async function startServer() {
       id: user.id,
       username: user.username,
       avatar: user.avatar,
-      isOnline: !!user.is_online,
-      lastSeen: user.last_seen,
+      isOnline: user.hide_online ? false : !!user.is_online,
+      lastSeen: user.hide_last_seen ? null : user.last_seen,
       bio: user.bio || "",
       dob: user.dob || null,
+      cover: user.cover || null,
     });
   });
 
   app.put("/api/user", (req, res) => {
     const authUser = getAuthUser(req);
-    const { avatar, bio, dob, phone } = req.body as {
+    const { avatar, cover, bio, dob, phone, hideLastSeen, hideOnline } = req.body as {
       avatar?: string;
+      cover?: string;
       bio?: string;
       dob?: string | null;
       phone?: string;
+      hideLastSeen?: boolean;
+      hideOnline?: boolean;
     };
     const current = db
       .prepare("SELECT * FROM users WHERE username = ?")
@@ -932,6 +949,15 @@ async function startServer() {
     if (!current) return res.status(404).json({ error: "Usuário não encontrado" });
 
     const newAvatar = typeof avatar === "string" ? avatar.slice(0, 2000) : current.avatar;
+    // Capa: string vazia limpa; URL validada igual ao avatar de grupo.
+    let newCover = current.cover;
+    if (typeof cover === "string") {
+      const v = cover.trim();
+      if (v && !/^(https?:\/\/|\/uploads\/)\S+$/i.test(v)) {
+        return res.status(400).json({ error: "Imagem de capa inválida" });
+      }
+      newCover = v || null;
+    }
     const newBio = typeof bio === "string" ? bio.slice(0, 200) : current.bio;
     const newDob = typeof dob === "string" ? dob.slice(0, 20) : dob === null ? null : current.dob;
     // Telefone: string normalizada (só dígitos) ou mantém o atual; "" limpa.
@@ -943,30 +969,63 @@ async function startServer() {
       }
       newPhone = digits || null;
     }
+    const newHideLastSeen =
+      typeof hideLastSeen === "boolean" ? (hideLastSeen ? 1 : 0) : current.hide_last_seen;
+    const newHideOnline =
+      typeof hideOnline === "boolean" ? (hideOnline ? 1 : 0) : current.hide_online;
 
-    db.prepare("UPDATE users SET avatar = ?, bio = ?, dob = ?, phone = ? WHERE username = ?").run(
+    db.prepare(
+      "UPDATE users SET avatar = ?, cover = ?, bio = ?, dob = ?, phone = ?, hide_last_seen = ?, hide_online = ? WHERE username = ?",
+    ).run(
       newAvatar,
+      newCover,
       newBio,
       newDob,
       newPhone,
+      newHideLastSeen,
+      newHideOnline,
       authUser.username,
     );
 
     const updated = db
       .prepare(
-        "SELECT id, username, avatar, is_online, last_seen, bio, dob, phone FROM users WHERE username = ?",
+        "SELECT id, username, avatar, cover, is_online, last_seen, bio, dob, phone, hide_last_seen, hide_online FROM users WHERE username = ?",
       )
       .get(authUser.username) as any;
     res.json({
       id: updated.id,
       username: updated.username,
       avatar: updated.avatar,
+      cover: updated.cover || null,
       isOnline: !!updated.is_online,
       lastSeen: updated.last_seen,
       bio: updated.bio || "",
       dob: updated.dob || null,
       phone: updated.phone || null,
+      hideLastSeen: !!updated.hide_last_seen,
+      hideOnline: !!updated.hide_online,
     });
+  });
+
+  // Troca de senha da própria conta (exige a senha atual).
+  app.post("/api/user/password", (req, res) => {
+    const authUser = getAuthUser(req);
+    const currentPassword = String(req.body?.currentPassword || "");
+    const newPassword = String(req.body?.newPassword || "");
+    if (newPassword.length < 4) {
+      return res.status(400).json({ error: "A nova senha deve ter pelo menos 4 caracteres" });
+    }
+    const user = db
+      .prepare("SELECT password FROM users WHERE username = ?")
+      .get(authUser.username) as any;
+    if (!user || !bcrypt.compareSync(currentPassword, user.password)) {
+      return res.status(401).json({ error: "Senha atual incorreta" });
+    }
+    db.prepare("UPDATE users SET password = ? WHERE username = ?").run(
+      bcrypt.hashSync(newPassword, 10),
+      authUser.username,
+    );
+    res.json({ success: true });
   });
 
   app.get("/api/ice", (_req, res) => {
@@ -1272,7 +1331,9 @@ async function startServer() {
       });
 
     const users = db
-      .prepare("SELECT username, avatar, is_online, last_seen FROM users WHERE username != ?")
+      .prepare(
+        "SELECT username, avatar, is_online, last_seen, hide_online, hide_last_seen FROM users WHERE username != ?",
+      )
       .all(username) as any[];
 
     const dmChats = users
@@ -1285,8 +1346,8 @@ async function startServer() {
           name: u.username,
           avatar: u.avatar,
           type: "dm",
-          isOnline: !!u.is_online,
-          lastSeen: u.last_seen,
+          isOnline: u.hide_online ? false : !!u.is_online,
+          lastSeen: u.hide_last_seen ? null : u.last_seen,
           last_message: last ? messagePreview(last) : "Inicie uma conversa",
           last_timestamp: last ? last.timestamp : new Date(0).toISOString(),
           unreadCount: getUnreadCount(id, username),
@@ -1837,12 +1898,15 @@ async function startServer() {
       id: user.id,
       username: user.username,
       avatar: user.avatar,
+      cover: user.cover || null,
       bio: user.bio || "",
       dob: user.dob || null,
       phone: user.phone || null,
       role: user.role || "user",
       isOnline: !!user.is_online,
       lastSeen: user.last_seen || null,
+      hideLastSeen: !!user.hide_last_seen,
+      hideOnline: !!user.hide_online,
     });
   });
 
@@ -1936,7 +2000,17 @@ async function startServer() {
       if (name === target) sock.terminate();
     }
     if (banned) {
-      broadcastAll({ type: "user_status", payload: { userId: target, isOnline: false, lastSeen } });
+      const priv = db
+        .prepare("SELECT hide_online, hide_last_seen FROM users WHERE username = ?")
+        .get(target) as any;
+      broadcastAll({
+        type: "user_status",
+        payload: {
+          userId: target,
+          isOnline: false,
+          lastSeen: priv?.hide_last_seen ? null : lastSeen,
+        },
+      });
     }
     res.json({ success: true, banned });
   });
@@ -2068,7 +2142,18 @@ async function startServer() {
               });
             }
 
-            broadcastAll({ type: "user_status", payload: { userId: username, isOnline: true } });
+            // Presença mascarada pelas preferências de privacidade do usuário.
+            const priv = db
+              .prepare("SELECT hide_online, hide_last_seen FROM users WHERE username = ?")
+              .get(username) as any;
+            broadcastAll({
+              type: "user_status",
+              payload: {
+                userId: username,
+                isOnline: priv?.hide_online ? false : true,
+                lastSeen: priv?.hide_last_seen ? null : undefined,
+              },
+            });
           }
 
           return;
@@ -2519,7 +2604,17 @@ async function startServer() {
           lastSeen,
           userId,
         );
-        broadcastAll({ type: "user_status", payload: { userId, isOnline: false, lastSeen } });
+        const priv = db
+          .prepare("SELECT hide_online, hide_last_seen FROM users WHERE username = ?")
+          .get(userId) as any;
+        broadcastAll({
+          type: "user_status",
+          payload: {
+            userId,
+            isOnline: false,
+            lastSeen: priv?.hide_last_seen ? null : lastSeen,
+          },
+        });
       }
     });
   });
