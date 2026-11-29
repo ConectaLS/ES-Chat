@@ -2826,10 +2826,35 @@ const ChatWindow = ({
                       {isMuted ? "Ativar notificações" : "Silenciar notificações"}
                     </button>
                     <button
-                      onClick={() => {
+                      onClick={async () => {
                         setIsDropdownOpen(false);
                         const header = `Conversa: ${chat?.name || "conversa"}\nExportado em ${formatSP(new Date(), "dd/MM/yyyy HH:mm")}\n\n`;
-                        const body = messages
+                        // A API pagina desde a Fase 8: exportar o estado
+                        // `messages` (só a última página) truncava a conversa.
+                        // Busca o histórico inteiro em páginas de 200.
+                        let all = messages;
+                        if (chat?.id) {
+                          try {
+                            const collected: Message[] = [];
+                            let before = 0;
+                            for (let page = 0; page < 500; page++) {
+                              const res = await apiFetch(
+                                `/api/messages/${chat.id}?limit=200${before ? `&before=${before}` : ""}`,
+                              );
+                              const data = await res.json();
+                              const batch: Message[] = Array.isArray(data?.messages)
+                                ? data.messages
+                                : [];
+                              collected.unshift(...batch);
+                              if (!data?.hasMore || !batch.length) break;
+                              before = batch[0].id;
+                            }
+                            all = collected;
+                          } catch (err) {
+                            console.error("Falha ao buscar histórico para exportar:", err);
+                          }
+                        }
+                        const body = all
                           .map((m) => {
                             const when = formatSP(m.timestamp, "dd/MM/yyyy HH:mm");
                             const poll = m.type === "poll" ? parsePoll(m.content) : null;
@@ -6256,6 +6281,13 @@ export default function App() {
   const [callStatus, setCallStatus] = useState<"Chamando" | "Conectado" | "Idle">("Idle");
   const [isMicOn, setIsMicOn] = useState(true);
   const [isCamOn, setIsCamOn] = useState(true);
+  /** Aviso de degradação de mídia (sem câmera/mic) exibido na tela da chamada. */
+  const [mediaWarning, setMediaWarning] = useState<string | null>(null);
+  /** Dispositivos ausentes na chamada atual (botões ficam desabilitados). */
+  const [callDevices, setCallDevices] = useState<{ camMissing: boolean; micMissing: boolean }>({
+    camMissing: false,
+    micMissing: false,
+  });
   const [remoteMediaState, setRemoteMediaState] = useState<{ micOn: boolean; camOn: boolean }>({
     micOn: true,
     camOn: true,
@@ -6304,10 +6336,18 @@ export default function App() {
     camOnRef.current = isCamOn;
   }, [isCamOn]);
 
-  /** Envio seguro: os handlers do WS não podem depender do `socket` do closure. */
-  const wsSend = (payload: unknown) => {
+  /**
+   * Envio seguro: os handlers do WS não podem depender do `socket` do closure.
+   * Devolve `false` quando a conexão está fechada — chamadas usam isso para
+   * avisar em vez de descartar o sinal em silêncio.
+   */
+  const wsSend = (payload: unknown): boolean => {
     const s = socketRef.current;
-    if (s && s.readyState === WebSocket.OPEN) s.send(JSON.stringify(payload));
+    if (s && s.readyState === WebSocket.OPEN) {
+      s.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
   };
 
   const activeChatIdRef = useRef<string | null>(null);
@@ -7090,7 +7130,10 @@ export default function App() {
               setCallInfo((prev) => ({ ...prev, active: true, incoming: false, outgoing: false }));
               setCallStatus("Conectado");
               await processPendingOffers(chatId || callInfoRef.current.chatId);
-            } catch {}
+            } catch (err) {
+              // Catch vazio escondia falha ao aplicar a resposta do outro lado.
+              console.error("Falha ao processar resposta de chamada:", err);
+            }
           }
         } else if (message.type === "ice_candidate") {
           const { from, to, candidate } = message.payload || {};
@@ -7490,7 +7533,19 @@ export default function App() {
   const activeChat = chats.find((c) => c.id === activeChatId) || null;
   const otherUserInDM = activeChat && activeChat.id?.startsWith("dm-") ? activeChat.name : null;
 
-  const ensureLocalMedia = async (kind: "voice" | "video" = "video") => {
+  /**
+   * Garante mídia local com degradação máxima (escolha do usuário):
+   *  1. vídeo+áudio → perfeito;
+   *  2. sem câmera/bloqueada → tenta só áudio ("atendendo só com áudio");
+   *  3. sem microfone/negado → entra "só para ouvir" (sem lançar erro).
+   * Sempre devolve os flags + um aviso quando degradou, com diagnóstico
+   * (quantos dispositivos o navegador enxerga) e guia de liberação.
+   */
+  const ensureLocalMedia = async (
+    kind: "voice" | "video",
+  ): Promise<{ camMissing: boolean; micMissing: boolean; warning: string | null }> => {
+    const needsVideo = kind === "video";
+
     // Stream antigo com tracks encerradas (chamada anterior) não serve: pedir
     // de novo senão o PC recebe mídia morta e a chamada "nunca conecta".
     if (localStreamRef.current) {
@@ -7500,35 +7555,136 @@ export default function App() {
         localStreamRef.current = null;
       }
     }
-    if (!localStreamRef.current) {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia(
-          kind === "voice" ? { audio: true } : { video: true, audio: true },
-        );
-        localStreamRef.current = stream;
-        if (localVideoRef.current) {
-          // @ts-ignore
-          localVideoRef.current.srcObject = stream;
-        }
-      } catch (err: any) {
-        // Erros viram mensagem legível: antes o catch vazio deixava o clique
-        // do botão "atender/ligar" morrer em silêncio.
-        const name = err?.name;
-        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-          throw new Error(
-            "Permissão de microfone/câmera negada. Libere o acesso no ícone da barra de endereço e tente de novo.",
-          );
-        }
-        if (name === "NotFoundError" || name === "OverconstrainedError") {
-          throw new Error(
-            kind === "voice"
-              ? "Nenhum microfone encontrado neste dispositivo."
-              : "Câmera ou microfone não encontrado neste dispositivo.",
-          );
-        }
-        throw new Error(err?.message || "Não foi possível acessar microfone/câmera.");
+
+    // Reutiliza só com as tracks que a chamada precisa: sem essa checagem uma
+    // chamada de vídeo recebia stream de áudio antigo e o outro lado ficava
+    // sem imagem (só verificava "alguma track live").
+    if (localStreamRef.current) {
+      const hasAudio = localStreamRef.current.getAudioTracks().some((t) => t.readyState === "live");
+      const hasVideo = localStreamRef.current.getVideoTracks().some((t) => t.readyState === "live");
+      if (hasAudio && (!needsVideo || hasVideo)) {
+        return { camMissing: false, micMissing: false, warning: null };
       }
+      localStreamRef.current.getTracks().forEach((t) => t.stop());
+      localStreamRef.current = null;
     }
+
+    const attach = (stream: MediaStream) => {
+      localStreamRef.current = stream;
+      if (localVideoRef.current) {
+        // @ts-ignore
+        localVideoRef.current.srcObject = stream;
+      }
+    };
+
+    // Diagnóstico: distingue "sem hardware" de "permissão negada".
+    const deviceSummary = async () => {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const cams = devices.filter((d) => d.kind === "videoinput").length;
+        const mics = devices.filter((d) => d.kind === "audioinput").length;
+        return `${cams} câmera(s) e ${mics} microfone(s) visíveis`;
+      } catch {
+        return "não foi possível listar os dispositivos";
+      }
+    };
+    const permissionGuide =
+      "Guia: libere o acesso no ícone da barra de endereço, confira a privacidade do Windows e, no Brave, os Shields.";
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      return {
+        camMissing: true,
+        micMissing: true,
+        warning: `Não foi possível acessar microfone/câmera neste navegador. ${permissionGuide}`,
+      };
+    }
+
+    let lastErrorName = "";
+    const attempt = async (constraints: MediaStreamConstraints): Promise<MediaStream | null> => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        const tracks = stream.getTracks();
+        if (!tracks.some((t) => t.readyState === "live")) {
+          tracks.forEach((t) => t.stop());
+          lastErrorName = "NotReadableError";
+          return null;
+        }
+        return stream;
+      } catch (err: any) {
+        lastErrorName = err?.name || "Error";
+        return null;
+      }
+    };
+    const isPermission = (name: string) =>
+      name === "NotAllowedError" || name === "PermissionDeniedError";
+
+    if (needsVideo) {
+      const full = await attempt({ video: true, audio: true });
+      if (full) {
+        attach(full);
+        return { camMissing: false, micMissing: false, warning: null };
+      }
+      const camError = lastErrorName;
+      const audioOnly = await attempt({ audio: true });
+      if (audioOnly) {
+        attach(audioOnly);
+        const summary = await deviceSummary();
+        return {
+          camMissing: true,
+          micMissing: false,
+          warning: isPermission(camError)
+            ? `Câmera bloqueada — atendendo só com áudio. ${permissionGuide} (${summary}).`
+            : `Sem câmera — atendendo só com áudio. (${summary})`,
+        };
+      }
+      const summary = await deviceSummary();
+      return {
+        camMissing: true,
+        micMissing: true,
+        warning: isPermission(lastErrorName)
+          ? `Permissão de microfone/câmera negada — você entrou só para ouvir. ${permissionGuide} (${summary}).`
+          : `Nenhum microfone encontrado — você entrou só para ouvir. (${summary})`,
+      };
+    }
+
+    const audio = await attempt({ audio: true });
+    if (audio) {
+      attach(audio);
+      return { camMissing: false, micMissing: false, warning: null };
+    }
+    const summary = await deviceSummary();
+    return {
+      camMissing: false,
+      micMissing: true,
+      warning: isPermission(lastErrorName)
+        ? `Permissão de microfone negada — você entrou só para ouvir. ${permissionGuide} (${summary}).`
+        : `Nenhum microfone encontrado — você entrou só para ouvir. (${summary})`,
+    };
+  };
+
+  /**
+   * Aplica o resultado do ensureLocalMedia na UI (aviso + botões) e devolve
+   * o que deve ser anunciado ao outro lado via media_state — honesto: sem
+   * câmera o camOn sai `false` em vez de sempre `true`.
+   */
+  const applyMediaResult = (
+    kind: "voice" | "video",
+    media: { camMissing: boolean; micMissing: boolean; warning: string | null },
+  ) => {
+    setMediaWarning(media.warning);
+    setCallDevices({
+      camMissing: kind === "video" ? media.camMissing : false,
+      micMissing: media.micMissing,
+    });
+    const micOk = !media.micMissing;
+    setIsMicOn(micOk);
+    micOnRef.current = micOk;
+    if (kind === "video") {
+      const camOk = !media.camMissing;
+      setIsCamOn(camOk);
+      camOnRef.current = camOk;
+    }
+    return { micOk, camOk: kind === "video" && !media.camMissing };
   };
 
   const createPeer = async (
@@ -7710,7 +7866,8 @@ export default function App() {
   ) => {
     if (!currentUser) return;
     try {
-      await ensureLocalMedia(kind);
+      const media = await ensureLocalMedia(kind);
+      const { micOk, camOk } = applyMediaResult(kind, media);
       let pc = peersRef.current.get(from);
       if (pc && pc.signalingState === "have-local-offer") {
         // Glare: minha oferta para este par ainda não foi respondida —
@@ -7728,10 +7885,14 @@ export default function App() {
       await flushIce(from);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      wsSend({
-        type: "accept_call",
-        payload: { chatId, from: currentUser.username, to: from, answer },
-      });
+      if (
+        !wsSend({
+          type: "accept_call",
+          payload: { chatId, from: currentUser.username, to: from, answer },
+        })
+      ) {
+        throw new Error("Conexão perdida — tente de novo em instantes.");
+      }
       setCallInfo((prev) => ({
         ...prev,
         active: true,
@@ -7741,8 +7902,12 @@ export default function App() {
       }));
       setCallStatus("Conectado");
       stopRingtones();
-      broadcastMediaState(micOnRef.current, camOnRef.current, chatId);
-    } catch {}
+      broadcastMediaState(micOk, camOk, chatId);
+    } catch (err) {
+      // Catch vazio aqui escondia falha de resposta automática (glare): loga
+      // para diagnóstico em vez de descartar em silêncio.
+      console.error("Falha ao responder chamada automática:", err);
+    }
   };
 
   /** Responde ofertas que chegaram enquanto eu tomava uma decisão. */
@@ -7762,26 +7927,36 @@ export default function App() {
     }
     if (callInfoRef.current.active || callInfoRef.current.incoming || callInfoRef.current.outgoing)
       return;
+    let media: { camMissing: boolean; micMissing: boolean; warning: string | null };
     try {
-      await ensureLocalMedia(kind);
+      media = await ensureLocalMedia(kind);
     } catch (err: any) {
       alert(err?.message || "Não foi possível iniciar a chamada.");
       return;
     }
+    const { micOk, camOk } = applyMediaResult(kind, media);
     const pc = await createPeer(otherUserInDM, activeChat.id);
     if (!pc) return;
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    wsSend({
-      type: "start_call",
-      payload: {
-        chatId: activeChat.id,
-        from: currentUser.username,
-        to: otherUserInDM,
-        offer,
-        kind,
-      },
-    });
+    if (
+      !wsSend({
+        type: "start_call",
+        payload: {
+          chatId: activeChat.id,
+          from: currentUser.username,
+          to: otherUserInDM,
+          offer,
+          kind,
+        },
+      })
+    ) {
+      // Socket fechado: descartar o sinal em silêncio deixava o outro lado
+      // "tocando" para sempre. Limpa o peer/streams e avisa.
+      alert("Conexão perdida — tente de novo em instantes.");
+      endCall(false);
+      return;
+    }
     setCallInfo({
       active: false,
       incoming: false,
@@ -7793,7 +7968,7 @@ export default function App() {
       kind,
     });
     setCallStatus("Chamando");
-    sendMediaState(true, kind === "video", otherUserInDM, activeChat.id);
+    sendMediaState(micOk, camOk, otherUserInDM, activeChat.id);
     if (kind === "voice") startRingback();
   };
 
@@ -7817,30 +7992,38 @@ export default function App() {
       alert("Este grupo não tem outros participantes.");
       return;
     }
+    let media: { camMissing: boolean; micMissing: boolean; warning: string | null };
     try {
-      await ensureLocalMedia("video");
+      media = await ensureLocalMedia("video");
     } catch (err: any) {
       alert(err?.message || "Não foi possível iniciar a chamada.");
       return;
     }
+    const { micOk, camOk } = applyMediaResult("video", media);
     const participants = [currentUser.username, ...members];
     for (const member of members) {
       const pc = await createPeer(member, activeChat.id);
       if (!pc) continue;
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      wsSend({
-        type: "start_call",
-        payload: {
-          chatId: activeChat.id,
-          from: currentUser.username,
-          to: member,
-          offer,
-          kind: "video",
-          participants,
-        },
-      });
-      sendMediaState(true, true, member, activeChat.id);
+      if (
+        !wsSend({
+          type: "start_call",
+          payload: {
+            chatId: activeChat.id,
+            from: currentUser.username,
+            to: member,
+            offer,
+            kind: "video",
+            participants,
+          },
+        })
+      ) {
+        alert("Conexão perdida — tente de novo em instantes.");
+        endCall(false);
+        return;
+      }
+      sendMediaState(micOk, camOk, member, activeChat.id);
     }
     setCallInfo({
       active: false,
@@ -7863,26 +8046,40 @@ export default function App() {
       return;
     }
     stopRingtones();
+    let media: { camMissing: boolean; micMissing: boolean; warning: string | null };
     try {
-      await ensureLocalMedia(info.kind || "video");
+      media = await ensureLocalMedia(info.kind || "video");
+    } catch (err: any) {
+      alert(err?.message || "Não foi possível atender a chamada.");
+      return;
+    }
+    const { micOk, camOk } = applyMediaResult(info.kind || "video", media);
+    try {
       const pc = await createPeer(info.from, info.chatId);
       if (!pc) return;
       await pc.setRemoteDescription(new RTCSessionDescription(info.offer));
       await flushIce(info.from);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      wsSend({
-        type: "accept_call",
-        payload: {
-          chatId: info.chatId,
-          from: currentUser.username,
-          to: info.from,
-          answer,
-        },
-      });
+      if (
+        !wsSend({
+          type: "accept_call",
+          payload: {
+            chatId: info.chatId,
+            from: currentUser.username,
+            to: info.from,
+            answer,
+          },
+        })
+      ) {
+        // Enviar em silêncio com o socket fechado faria o outro lado esperar
+        // para sempre. Lança para o catch: o alerta aparece e a UI de
+        // recebida fica para o usuário tentar de novo.
+        throw new Error("Conexão perdida — tente de novo em instantes.");
+      }
       setCallInfo((prev) => ({ ...prev, active: true, incoming: false, outgoing: false }));
       setCallStatus("Conectado");
-      sendMediaState(true, (info.kind || "video") === "video", info.from, info.chatId);
+      sendMediaState(micOk, camOk, info.from, info.chatId);
 
       // Malha: completa os pares que faltam com os demais participantes.
       // Só quem tem o username menor oferece — cada par tem exatamente uma
@@ -7896,18 +8093,22 @@ export default function App() {
           if (!oPc) continue;
           const offer = await oPc.createOffer();
           await oPc.setLocalDescription(offer);
-          wsSend({
-            type: "start_call",
-            payload: {
-              chatId: info.chatId,
-              from: currentUser.username,
-              to: other,
-              offer,
-              kind: info.kind || "video",
-              participants: info.participants,
-            },
-          });
-          sendMediaState(true, (info.kind || "video") === "video", other, info.chatId);
+          if (
+            !wsSend({
+              type: "start_call",
+              payload: {
+                chatId: info.chatId,
+                from: currentUser.username,
+                to: other,
+                offer,
+                kind: info.kind || "video",
+                participants: info.participants,
+              },
+            })
+          ) {
+            throw new Error("Conexão perdida — tente de novo em instantes.");
+          }
+          sendMediaState(micOk, camOk, other, info.chatId);
         }
       }
       await processPendingOffers(info.chatId);
@@ -7972,6 +8173,8 @@ export default function App() {
     setIsCamOn(true);
     setIsScreenSharing(false);
     setShowDevicePanel(false);
+    setMediaWarning(null);
+    setCallDevices({ camMissing: false, micMissing: false });
   };
 
   /** Screen share: troca a track de vídeo de todos os pares pela da tela. */
@@ -8227,6 +8430,7 @@ export default function App() {
             </div>
             <div className="flex items-center gap-3">
               <button
+                disabled={callDevices.micMissing}
                 onClick={() => {
                   const next = !isMicOn;
                   setIsMicOn(next);
@@ -8235,12 +8439,26 @@ export default function App() {
                   }
                   broadcastMediaState(next, isCamOn);
                 }}
-                className={"p-2 rounded-full " + (isMicOn ? "bg-white/10" : "bg-red-600/70")}
-                title={isMicOn ? "Desligar microfone" : "Ligar microfone"}
+                className={
+                  "p-2 rounded-full " +
+                  (callDevices.micMissing
+                    ? "bg-white/5 opacity-50 cursor-not-allowed"
+                    : isMicOn
+                      ? "bg-white/10"
+                      : "bg-red-600/70")
+                }
+                title={
+                  callDevices.micMissing
+                    ? "Microfone indisponível neste dispositivo"
+                    : isMicOn
+                      ? "Desligar microfone"
+                      : "Ligar microfone"
+                }
               >
                 {isMicOn ? <Mic size={18} /> : <MicOff size={18} />}
               </button>
               <button
+                disabled={callDevices.camMissing}
                 onClick={() => {
                   const next = !isCamOn;
                   setIsCamOn(next);
@@ -8249,8 +8467,21 @@ export default function App() {
                   }
                   broadcastMediaState(isMicOn, next);
                 }}
-                className={"p-2 rounded-full " + (isCamOn ? "bg-white/10" : "bg-red-600/70")}
-                title={isCamOn ? "Desligar câmera" : "Ligar câmera"}
+                className={
+                  "p-2 rounded-full " +
+                  (callDevices.camMissing
+                    ? "bg-white/5 opacity-50 cursor-not-allowed"
+                    : isCamOn
+                      ? "bg-white/10"
+                      : "bg-red-600/70")
+                }
+                title={
+                  callDevices.camMissing
+                    ? "Câmera indisponível neste dispositivo"
+                    : isCamOn
+                      ? "Desligar câmera"
+                      : "Ligar câmera"
+                }
               >
                 <Camera size={18} />
               </button>
@@ -8261,7 +8492,9 @@ export default function App() {
                     setAudioInputs(devices.filter((d) => d.kind === "audioinput"));
                     setVideoInputs(devices.filter((d) => d.kind === "videoinput"));
                     setShowDevicePanel(true);
-                  } catch {}
+                  } catch (err) {
+                    console.error("Falha ao listar dispositivos de áudio/vídeo:", err);
+                  }
                 }}
                 className="p-2 rounded-full bg-white/10"
                 title="Trocar dispositivo"
@@ -8281,6 +8514,11 @@ export default function App() {
               )}
             </div>
           </div>
+          {mediaWarning && (
+            <div className="mb-4 max-w-lg rounded-lg border border-amber-400/40 bg-amber-500/15 px-4 py-3 text-center text-sm text-amber-200">
+              ⚠️ {mediaWarning}
+            </div>
+          )}
           {callInfo.active ? (
             callInfo.participants && callInfo.participants.length > 1 ? (
               /* Grupo: malha completa — um tile por participante. */
