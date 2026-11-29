@@ -11,6 +11,8 @@ export interface Message {
   isDeleted?: boolean;
   editedAt?: string;
   pinned?: boolean;
+  /** Autor original quando a mensagem foi encaminhada. */
+  forwardedFrom?: string;
   error?: string;
   reactions?: { emoji: string; user: string }[];
   replyTo?: {

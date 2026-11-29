@@ -84,6 +84,15 @@
   width: 6px;
 }
 
+/* Touch (celular/tablet): sem hover — as ações da mensagem ficam sempre
+   visíveis quando a posição couber (≥768px). Em telas estreitas elas saem
+   do fluxo (max-md:hidden) e o acesso é pela barra de seleção (long-press). */
+@media (hover: none) and (min-width: 768px) {
+  .msg-actions {
+    opacity: 1 !important;
+  }
+}
+
 .custom-scrollbar::-webkit-scrollbar-track {
   background: transparent;
 }

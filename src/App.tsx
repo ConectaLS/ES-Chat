@@ -1817,33 +1817,84 @@ const ChatWindow = ({
 
       {/* Chat Header */}
       {isSelectionMode ? (
-        <div className="flex items-center justify-between p-3 bg-emerald-500 text-white z-10 shadow-sm">
-          <div className="flex items-center gap-4">
+        <div className="flex items-center justify-between p-2 sm:p-3 bg-emerald-500 text-white z-10 shadow-sm">
+          <div className="flex items-center gap-2 sm:gap-4 min-w-0">
             <button
               onClick={() => {
                 setIsSelectionMode(false);
                 setSelectedMessageIds([]);
               }}
+              className="p-1 shrink-0"
             >
               <X size={24} />
             </button>
-            <span className="font-bold text-lg">{selectedMessageIds.length} Selecionado(s)</span>
+            <span className="font-bold text-sm sm:text-lg truncate">
+              {selectedMessageIds.length} Selecionado(s)
+            </span>
           </div>
-          <div className="flex gap-2">
+          <div className="flex gap-1 sm:gap-2">
             <button
               onClick={() => setIsForwarding(true)}
-              className="p-2 hover:bg-emerald-600 rounded-full"
+              className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
               title="Encaminhar"
             >
               <Forward size={24} />
             </button>
             <button
               onClick={handleBulkDelete}
-              className="p-2 hover:bg-emerald-600 rounded-full"
+              className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
               title="Apagar"
             >
               <Trash2 size={24} />
             </button>
+            {/* Ações de uso único (também o caminho das ações por mensagem no
+                mobile, onde não existe hover): responder/fixar/editar. */}
+            {selectedMessageIds.length === 1 &&
+              (() => {
+                const sel = messages.find((m) => m.id === selectedMessageIds[0]);
+                if (!sel || sel.isDeleted) return null;
+                const exit = () => {
+                  setIsSelectionMode(false);
+                  setSelectedMessageIds([]);
+                };
+                return (
+                  <>
+                    <button
+                      onClick={() => {
+                        setReplyingTo(sel);
+                        exit();
+                      }}
+                      className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
+                      title="Responder"
+                    >
+                      <ArrowLeft size={24} className="transform rotate-180" />
+                    </button>
+                    <button
+                      onClick={() => {
+                        onPinMessage(sel.id, !sel.pinned);
+                        exit();
+                      }}
+                      className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
+                      title={sel.pinned ? "Desafixar" : "Fixar mensagem"}
+                    >
+                      {sel.pinned ? <PinOff size={24} /> : <Pin size={24} />}
+                    </button>
+                    {sel.type === "text" && sel.sender === currentUser?.username && (
+                      <button
+                        onClick={() => {
+                          setEditingMessageId(sel.id);
+                          setEditDraft(sel.content);
+                          exit();
+                        }}
+                        className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
+                        title="Editar mensagem"
+                      >
+                        <Pencil size={24} />
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
           </div>
         </div>
       ) : (
@@ -1853,7 +1904,7 @@ const ChatWindow = ({
             isDarkMode ? "bg-gray-800 border-gray-700" : "bg-gray-50 border-gray-200",
           )}
         >
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               onClick={onBack}
               className={cn(
@@ -1892,10 +1943,10 @@ const ChatWindow = ({
               )}
             </div>
 
-            <div className="flex flex-col">
+            <div className="flex flex-col min-w-0">
               <h3
                 className={cn(
-                  "font-semibold text-sm leading-tight",
+                  "font-semibold text-sm leading-tight truncate",
                   isDarkMode ? "text-gray-100" : "text-gray-800",
                 )}
               >
@@ -1907,7 +1958,7 @@ const ChatWindow = ({
                     key="group"
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
-                    className="text-xs text-gray-500 font-medium"
+                    className="text-xs text-gray-500 font-medium truncate"
                   >
                     {typeof chat.memberCount === "number"
                       ? `${chat.memberCount} participante${chat.memberCount === 1 ? "" : "s"}`
@@ -1937,7 +1988,7 @@ const ChatWindow = ({
                     key="offline"
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
-                    className="text-xs text-gray-500 font-medium"
+                    className="text-xs text-gray-500 font-medium truncate"
                   >
                     {chat.lastSeen
                       ? `Visto por último ${formatSP(new Date(chat.lastSeen), "d 'de' MMM 'às' HH:mm")}`
@@ -1948,7 +1999,10 @@ const ChatWindow = ({
             </div>
           </div>
           <div
-            className={cn("flex gap-2 sm:gap-4", isDarkMode ? "text-gray-400" : "text-gray-500")}
+            className={cn(
+              "flex gap-0.5 sm:gap-2 md:gap-4 shrink-0",
+              isDarkMode ? "text-gray-400" : "text-gray-500",
+            )}
           >
             <button
               onClick={() => setIsDarkMode(!isDarkMode)}
@@ -2029,7 +2083,7 @@ const ChatWindow = ({
             )}
             <div
               className={cn(
-                "w-[1px] h-6 mx-1 self-center",
+                "hidden sm:block w-[1px] h-6 mx-1 self-center",
                 isDarkMode ? "bg-gray-600" : "bg-gray-300",
               )}
             ></div>
@@ -2316,7 +2370,7 @@ const ChatWindow = ({
                     )}
                   >
                     {msg.sender === currentUser?.username && !msg.isDeleted && !isSelectionMode && (
-                      <div className="absolute -left-8 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col gap-1">
+                      <div className="absolute -left-8 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col gap-1 max-md:hidden">
                         {msg.type === "text" && (
                           <div
                             className="cursor-pointer text-gray-500 p-1.5 bg-white rounded-full shadow-md hover:bg-gray-50"
@@ -2346,7 +2400,7 @@ const ChatWindow = ({
                     {!msg.isDeleted && !isSelectionMode && (
                       <div
                         className={cn(
-                          "absolute top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity flex gap-1",
+                          "msg-actions absolute top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity flex gap-1 max-md:hidden",
                           msg.sender === currentUser?.username ? "-left-24" : "-right-16",
                         )}
                       >
@@ -2441,6 +2495,13 @@ const ChatWindow = ({
                                 ? "🎵 Áudio"
                                 : msg.replyTo.content}
                         </div>
+                      </div>
+                    )}
+
+                    {msg.forwardedFrom && !msg.isDeleted && (
+                      <div className="mb-1 flex items-center gap-1 text-xs italic text-emerald-600 dark:text-emerald-400">
+                        <Forward size={12} />
+                        <span>Encaminhada de {msg.forwardedFrom}</span>
                       </div>
                     )}
 
@@ -2667,7 +2728,7 @@ const ChatWindow = ({
               exit={{ scale: 0, opacity: 0 }}
               onClick={scrollToBottom}
               className={cn(
-                "fixed bottom-24 right-8 p-2 rounded-full shadow-lg z-20 border hover:shadow-xl transition-all",
+                "fixed bottom-24 right-4 md:right-8 p-2 rounded-full shadow-lg z-20 border hover:shadow-xl transition-all",
                 isDarkMode
                   ? "bg-gray-800 text-gray-400 hover:text-emerald-400 border-gray-700"
                   : "bg-white text-gray-500 hover:text-emerald-500 border-gray-100",
@@ -2695,7 +2756,7 @@ const ChatWindow = ({
             initial={{ height: 0 }}
             animate={{ height: 350 }}
             exit={{ height: 0 }}
-            className="overflow-hidden bg-white z-20"
+            className="overflow-hidden bg-white z-20 max-h-[45vh]"
           >
             <EmojiPicker
               width="100%"
@@ -2768,20 +2829,35 @@ const ChatWindow = ({
           </div>
         ) : (
           <>
-            <Smile
-              size={24}
-              className={cn(
-                "cursor-pointer",
-                showEmoji ? "text-emerald-500" : isDarkMode ? "text-gray-400" : "text-gray-500",
-              )}
+            <button
+              type="button"
               onClick={() => setShowEmoji(!showEmoji)}
-            />
-            <div className="relative">
-              <Paperclip
-                size={24}
-                className={cn("cursor-pointer", isDarkMode ? "text-gray-400" : "text-gray-500")}
+              title="Emojis"
+              className={cn(
+                "p-2 -m-1 rounded-full transition-colors shrink-0",
+                showEmoji
+                  ? "text-emerald-500"
+                  : isDarkMode
+                    ? "text-gray-400 hover:bg-gray-700"
+                    : "text-gray-500 hover:bg-gray-200",
+              )}
+            >
+              <Smile size={24} />
+            </button>
+            <div className="relative shrink-0">
+              <button
+                type="button"
                 onClick={() => setShowAttach(!showAttach)}
-              />
+                title="Anexar"
+                className={cn(
+                  "p-2 -m-1 rounded-full transition-colors",
+                  isDarkMode
+                    ? "text-gray-400 hover:bg-gray-700"
+                    : "text-gray-500 hover:bg-gray-200",
+                )}
+              >
+                <Paperclip size={24} />
+              </button>
               <AnimatePresence>
                 {showAttach && (
                   <motion.div
@@ -5422,6 +5498,9 @@ export default function App() {
             chatId: targetChatId,
             type: originalMessage.type,
             mediaUrl: originalMessage.mediaUrl,
+            // Atribuição: preserva o autor original (e a origem da cadeia se a
+            // mensagem já era um encaminhamento).
+            forwardedFrom: originalMessage.forwardedFrom || originalMessage.sender,
           },
         };
         socket.send(JSON.stringify(msg));
@@ -5760,7 +5839,7 @@ export default function App() {
   if (!currentUser) {
     return (
       <div className="h-screen w-full flex items-center justify-center bg-gradient-to-br from-emerald-50 to-[#dcf8c6] dark:from-gray-900 dark:to-gray-800 p-4">
-        <div className="bg-white p-8 rounded-2xl shadow-2xl w-full max-w-md border border-emerald-100 dark:bg-gray-800 dark:border-gray-700">
+        <div className="bg-white p-6 sm:p-8 rounded-2xl shadow-2xl w-full max-w-md border border-emerald-100 dark:bg-gray-800 dark:border-gray-700">
           <div className="flex flex-col items-center mb-8">
             <div className="w-20 h-20 bg-emerald-500 rounded-full flex items-center justify-center mb-4 shadow-lg shadow-emerald-200">
               <MessageSquare size={40} className="text-white" />
@@ -5848,7 +5927,12 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-full flex overflow-hidden bg-[#dadbd3] dark:bg-gray-950">
+    // h-dvh: no iOS/Safari 100vh inclui a barra do navegador e esconde o
+    // composer; o valor inline cai para h-screen em navegadores sem suporte.
+    <div
+      className="h-screen w-full flex overflow-hidden bg-[#dadbd3] dark:bg-gray-950"
+      style={{ height: "100dvh" }}
+    >
       <div className="hidden md:block absolute top-0 left-0 w-full h-32 bg-[#00a884] z-0"></div>
 
       <div className="relative z-10 w-full h-full md:p-4 flex">

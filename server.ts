@@ -226,6 +226,7 @@ addColumn("ALTER TABLE messages ADD COLUMN reply_to_id INTEGER");
 addColumn("ALTER TABLE messages ADD COLUMN thumbnail_url TEXT");
 addColumn("ALTER TABLE messages ADD COLUMN edited_at DATETIME");
 addColumn("ALTER TABLE messages ADD COLUMN pinned INTEGER DEFAULT 0");
+addColumn("ALTER TABLE messages ADD COLUMN forwarded_from TEXT");
 addColumn("ALTER TABLE users ADD COLUMN is_online INTEGER DEFAULT 0");
 addColumn("ALTER TABLE users ADD COLUMN last_seen DATETIME");
 addColumn("ALTER TABLE users ADD COLUMN bio TEXT");
@@ -1471,6 +1472,7 @@ async function startServer() {
           m.is_deleted as isDeleted,
           m.pinned,
           strftime('%Y-%m-%dT%H:%M:%SZ', m.edited_at) as editedAt,
+          m.forwarded_from as forwardedFrom,
           r.id as replyToId, r.sender as replyToSender, r.content as replyToContent, r.type as replyToType,
           r.thumbnail_url as replyToThumbnail
         FROM messages m
@@ -1497,6 +1499,7 @@ async function startServer() {
       isDeleted: !!m.isDeleted,
       pinned: !!m.pinned,
       editedAt: m.editedAt || undefined,
+      forwardedFrom: m.forwardedFrom || undefined,
       replyTo: m.replyToId
         ? {
             id: m.replyToId,
@@ -1816,10 +1819,18 @@ async function startServer() {
             }
           }
 
+          // Atribuição de encaminhamento: username de origem (validado/comprido
+          // no servidor — nunca confiar no payload cru do cliente).
+          let forwardedFrom: string | null = null;
+          if (typeof payload.forwardedFrom === "string") {
+            const from = payload.forwardedFrom.trim().slice(0, 64);
+            if (from) forwardedFrom = from;
+          }
+
           const timestamp = nowIso();
           const info = db
             .prepare(
-              "INSERT INTO messages (sender, content, chat_id, type, media_url, reply_to_id, thumbnail_url, timestamp, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sent')",
+              "INSERT INTO messages (sender, content, chat_id, type, media_url, reply_to_id, thumbnail_url, forwarded_from, timestamp, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent')",
             )
             .run(
               sender,
@@ -1829,6 +1840,7 @@ async function startServer() {
               mediaUrl,
               replyToId,
               typeof payload.thumbnailUrl === "string" ? payload.thumbnailUrl.slice(0, 2000) : null,
+              forwardedFrom,
               timestamp,
             );
 
@@ -1871,6 +1883,7 @@ async function startServer() {
               status: "sent",
               isDeleted: false,
               replyTo,
+              forwardedFrom: forwardedFrom || undefined,
             },
           };
 

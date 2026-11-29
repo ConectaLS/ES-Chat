@@ -338,6 +338,26 @@ const main = async () => {
     JSON.stringify(adminWs.events.map((e) => e.type)),
   );
 
+  // 16. mensagem encaminhada carrega a atribuição forwardedFrom
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: {
+        chatId: msgGroupId,
+        content: "encaminhado",
+        type: "text",
+        forwardedFrom: "origem_x",
+      },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  check(
+    "encaminhada entrega com forwardedFrom",
+    !!ev && ev.payload.forwardedFrom === "origem_x",
+    JSON.stringify(ev && ev.payload),
+  );
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });
