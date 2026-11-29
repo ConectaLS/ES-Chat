@@ -211,6 +211,16 @@ db.exec(`
     contact_phone TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
+  CREATE TABLE IF NOT EXISTS calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    caller TEXT NOT NULL,
+    callee TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'voice',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    answered_at DATETIME,
+    ended_at DATETIME
+  );
 `);
 
 // Lightweight migrations for databases created by older versions.
@@ -766,6 +776,47 @@ async function startServer() {
       )
       .all();
     res.json(users);
+  });
+
+  /* ------------------------------ Chamadas ------------------------------- */
+
+  // Histórico de chamadas do usuário (recebidas e feitas), mais recentes
+  // primeiro. `missed` = nunca atendida; `duration` em segundos.
+  app.get("/api/calls", (req, res) => {
+    const me = (req as any).user!.username;
+    const rows = db
+      .prepare(
+        `SELECT c.id, c.chat_id, c.caller, c.callee, c.kind, c.created_at, c.answered_at, c.ended_at,
+                ch.name as chat_name, ch.avatar as chat_avatar
+         FROM calls c
+         LEFT JOIN chats ch ON ch.id = c.chat_id
+         WHERE c.caller = ? OR c.callee = ?
+         ORDER BY c.id DESC
+         LIMIT 50`,
+      )
+      .all(me, me) as any[];
+    res.json(
+      rows.map((r) => {
+        const duration =
+          r.answered_at && r.ended_at
+            ? Math.max(0, Math.round((Date.parse(r.ended_at) - Date.parse(r.answered_at)) / 1000))
+            : null;
+        return {
+          id: r.id,
+          chatId: r.chat_id,
+          peer: r.caller === me ? r.callee : r.caller,
+          direction: r.caller === me ? "out" : "in",
+          kind: r.kind === "video" ? "video" : "voice",
+          createdAt: r.created_at,
+          answeredAt: r.answered_at || null,
+          endedAt: r.ended_at || null,
+          duration,
+          missed: !r.answered_at,
+          chatName: r.chat_name || null,
+          avatar: r.chat_avatar || null,
+        };
+      }),
+    );
   });
 
   /* ------------------------------ Contatos ------------------------------- */
@@ -2418,6 +2469,30 @@ async function startServer() {
           if (callChatId) {
             if (!isChatParticipant(callChatId, sender) || !isChatParticipant(callChatId, target)) {
               return;
+            }
+          }
+
+          // Histórico de chamadas: registra início, atendimento e fim.
+          if (callChatId) {
+            const now = nowIso();
+            if (message.type === "start_call") {
+              db.prepare(
+                "INSERT INTO calls (chat_id, caller, callee, kind, created_at) VALUES (?, ?, ?, ?, ?)",
+              ).run(
+                callChatId,
+                sender,
+                target,
+                message.payload?.kind === "video" ? "video" : "voice",
+                now,
+              );
+            } else if (message.type === "accept_call") {
+              db.prepare(
+                "UPDATE calls SET answered_at = ? WHERE chat_id = ? AND caller = ? AND callee = ? AND answered_at IS NULL",
+              ).run(now, callChatId, target, sender);
+            } else if (message.type === "end_call") {
+              db.prepare(
+                "UPDATE calls SET ended_at = ? WHERE chat_id = ? AND ((caller = ? AND callee = ?) OR (caller = ? AND callee = ?)) AND ended_at IS NULL",
+              ).run(now, callChatId, sender, target, target, sender);
             }
           }
 

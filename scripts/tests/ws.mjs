@@ -452,6 +452,73 @@ const main = async () => {
     JSON.stringify(ev && ev.payload.members),
   );
 
+  // 20. start_call (voz) é relayado ao outro lado com kind
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "start_call",
+      payload: { chatId: msgGroupId, from: admin, to: member, kind: "voice", offer: { sdp: "x" } },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "start_call");
+  check(
+    "F4: start_call entregue com kind voice",
+    !!ev && ev.payload.kind === "voice" && ev.payload.from === admin,
+    JSON.stringify(ev && ev.payload),
+  );
+
+  // 21. accept_call volta para o chamador
+  adminWs.events.length = 0;
+  memberWs.ws.send(
+    JSON.stringify({
+      type: "accept_call",
+      payload: { chatId: msgGroupId, from: member, to: admin, answer: { sdp: "y" } },
+    }),
+  );
+  ev = await waitFor(adminWs.events, "accept_call");
+  check(
+    "F4: accept_call entregue ao chamador",
+    !!ev && ev.payload.from === member,
+    JSON.stringify(ev && ev.payload),
+  );
+
+  // 22. end_call encerra nos dois sentidos
+  adminWs.events.length = 0;
+  memberWs.ws.send(
+    JSON.stringify({ type: "end_call", payload: { chatId: msgGroupId, from: member, to: admin } }),
+  );
+  ev = await waitFor(adminWs.events, "end_call");
+  check(
+    "F4: end_call entregue ao chamador",
+    !!ev && ev.payload.from === member,
+    JSON.stringify(ev && ev.payload),
+  );
+
+  // 23. start_call de não-participante do chat é bloqueado
+  adminWs.events.length = 0;
+  guestWs.ws.send(
+    JSON.stringify({
+      type: "start_call",
+      payload: { chatId: msgGroupId, from: guest, to: admin, kind: "voice" },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  check(
+    "F4: start_call de não-participante bloqueado",
+    !adminWs.events.find((e) => e.type === "start_call"),
+    JSON.stringify(adminWs.events.map((e) => e.type)),
+  );
+
+  // 24. histórico de chamadas via REST (linhas gravadas pelo relay)
+  const callsRes = await req("/api/calls", { token: tokens[admin] });
+  check(
+    "F4: GET /api/calls devolve histórico",
+    callsRes.status === 200 &&
+      Array.isArray(callsRes.data) &&
+      callsRes.data.some((c) => c.chatId === msgGroupId && c.kind === "voice"),
+    JSON.stringify({ status: callsRes.status, n: callsRes.data?.length }),
+  );
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });
@@ -477,6 +544,10 @@ const main = async () => {
     db.prepare(`DELETE FROM message_reads WHERE username IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM chat_members WHERE username IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM contacts WHERE owner IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM calls WHERE caller IN (${inC}) OR callee IN (${inC})`).run(
+      ...testUsers,
+      ...testUsers,
+    );
     db.prepare(`DELETE FROM users WHERE username IN (${inC})`).run(...testUsers);
     db.close();
     console.log(`Limpeza: ${testUsers.length} usuários de teste removidos.`);
