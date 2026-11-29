@@ -23,6 +23,22 @@ const req = async (path, { method = "GET", token, body } = {}) => {
   return { status: res.status, data };
 };
 
+// Upload multipart (F9): mesmo formato do form do app (campo "file").
+const uploadReq = async (path, filename, mime, buffer, token) => {
+  const fd = new FormData();
+  fd.append("file", new Blob([buffer], { type: mime }), filename);
+  const res = await fetch(`${BASE}${path}`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: fd,
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {}
+  return { status: res.status, data };
+};
+
 const suffix = Date.now().toString(36);
 const users = ["g_admin", "g_member", "g_guest"].map((n) => `${n}_${suffix}`);
 const tokens = {};
@@ -240,6 +256,30 @@ const main = async () => {
 
   const adminDenied = await req("/api/admin/stats", { token: tokens[admin] });
   check("não-admin não acessa /api/admin", adminDenied.status === 403, String(adminDenied.status));
+
+  // --- Fase 11: testes E2E por papel — todos os endpoints admin ------------
+  const adminBattery = [
+    ["GET", "/api/admin/users", undefined],
+    ["POST", `/api/admin/users/${member}/role`, { role: "user" }],
+    ["POST", `/api/admin/users/${member}/ban`, { banned: true }],
+    ["POST", `/api/admin/users/${member}/password`, { newPassword: "x" }],
+    ["GET", "/api/admin/messages", undefined],
+    ["DELETE", "/api/admin/messages/1", undefined],
+  ];
+  for (const [method, url, body] of adminBattery) {
+    const r = await req(url, { method, token: tokens[admin], body });
+    check(
+      `F11: ${method} ${url.split("?")[0]} negado p/ não-admin => 403`,
+      r.status === 403,
+      String(r.status),
+    );
+  }
+  const adminNoToken = await req("/api/admin/users");
+  check(
+    "F11: /api/admin/users sem token => 401",
+    adminNoToken.status === 401,
+    String(adminNoToken.status),
+  );
 
   const shortRegister = await req("/api/register", {
     method: "POST",
@@ -934,6 +974,84 @@ const main = async () => {
     await req(`/api/groups/${f8Id}/leave`, { method: "POST", token: tokens[admin] });
   } catch (err) {
     check("F8: paginação e busca", false, err.message);
+  }
+
+  // F9. Documentos (upload de PDF/doc + mensagem `file`) e legenda de mídia.
+  try {
+    const pdf = await uploadReq(
+      "/api/upload",
+      "relatorio.pdf",
+      "application/pdf",
+      Buffer.from("%PDF-1.4 teste f9"),
+      tokens[admin],
+    );
+    check(
+      "F9: upload de PDF aceito",
+      pdf.status === 200 && pdf.data?.url?.endsWith(".pdf"),
+      JSON.stringify(pdf.data || pdf.status),
+    );
+
+    const html = await uploadReq(
+      "/api/upload",
+      "pagina.html",
+      "text/html",
+      Buffer.from("<script>alert(1)</script>"),
+      tokens[admin],
+    );
+    check("F9: upload de HTML recusado => 400", html.status === 400, String(html.status));
+
+    if (pdf.status === 200 && pdf.data?.url) {
+      const served = await fetch(`${BASE}${pdf.data.url}`);
+      const cd = served.headers.get("content-disposition") || "";
+      check(
+        "F9: PDF servido como download (attachment)",
+        served.status === 200 && cd.startsWith("attachment"),
+        `${served.status} ${cd}`,
+      );
+    }
+
+    // Mensagem `file` gravada e devolvida com o nome saneado no servidor.
+    const { default: Database } = await import("better-sqlite3");
+    const f9Group = await req("/api/groups", {
+      method: "POST",
+      token: tokens[admin],
+      body: { name: `F9 Docs ${suffix}`, members: [member] },
+    });
+    const f9Id = f9Group.data?.group?.id;
+    const f9db = new Database("chat.db");
+    f9db
+      .prepare(
+        "INSERT INTO messages (chat_id, sender, content, timestamp, type, media_url) VALUES (?, ?, ?, ?, 'file', ?)",
+      )
+      .run(
+        f9Id,
+        admin,
+        "..\\..\\notas f9.pdf",
+        new Date().toISOString(),
+        pdf.status === 200 ? pdf.data.url : "/uploads/x.pdf",
+      );
+    f9db.close();
+
+    const f9Msgs = await req(`/api/messages/${f9Id}?limit=5`, { token: tokens[admin] });
+    const f9File = (f9Msgs.data?.messages || []).find((m) => m.type === "file");
+    check(
+      "F9: mensagem file aparece no histórico",
+      !!f9File && f9File.mediaUrl?.endsWith(".pdf"),
+      JSON.stringify(f9File && { type: f9File.type, mediaUrl: f9File.mediaUrl }),
+    );
+
+    const f9Chats = await req("/api/chats", { token: tokens[admin] });
+    const f9Chat = (Array.isArray(f9Chats.data) ? f9Chats.data : []).find((c) => c.id === f9Id);
+    check(
+      "F9: preview da lista vira 📎 para arquivo",
+      !!f9Chat && String(f9Chat.last_message).startsWith("📎"),
+      String(f9Chat?.last_message),
+    );
+
+    await req(`/api/groups/${f9Id}/leave`, { method: "POST", token: tokens[member] });
+    await req(`/api/groups/${f9Id}/leave`, { method: "POST", token: tokens[admin] });
+  } catch (err) {
+    check("F9: documentos", false, err.message);
   }
 
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);

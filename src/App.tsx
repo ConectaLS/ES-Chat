@@ -54,6 +54,10 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Timer,
+  ChevronLeft,
+  ChevronRight,
+  FileText,
+  Download,
 } from "lucide-react";
 import { motion, AnimatePresence, MotionConfig } from "motion/react";
 import { Message, Chat, GroupMember } from "./types";
@@ -137,11 +141,40 @@ const isEmojiOnly = (text?: string): boolean => {
 // ramo próprio: o `content` é JSON e apareceria cru na lista.
 const messagePreviewText = (m?: { type?: string; content?: string } | null): string => {
   if (!m) return "";
-  if (m.type === "image") return "📷 Foto";
-  if (m.type === "video") return "📹 Vídeo";
+  if (m.type === "image") return m.content ? `📷 ${m.content.slice(0, 60)}` : "📷 Foto";
+  if (m.type === "video") return m.content ? `📹 ${m.content.slice(0, 60)}` : "📹 Vídeo";
   if (m.type === "audio") return "🎵 Áudio";
   if (m.type === "location") return "📍 Localização";
   if (m.type === "poll") return "📊 Enquete";
+  if (m.type === "file") return `📎 ${m.content || "Arquivo"}`;
+  return m.content || "";
+};
+
+// Conteúdo de uma linha no export (.txt) da conversa: mídia com legenda,
+// enquete com os votos e documento com nome + link (Fase 9).
+const exportTextFor = (m: Message): string => {
+  if (m.isDeleted) return "[mensagem apagada]";
+  if (m.type === "poll") {
+    const poll = parsePoll(m.content);
+    if (!poll) return "[enquete] (inválida)";
+    const votes = m.votes || [];
+    const total = votes.reduce((s, v) => s + v.count, 0);
+    const tally = votes
+      .slice()
+      .sort((a, b) => b.count - a.count)
+      .map((v) => `${poll.opts[v.choice] ?? `opção ${v.choice + 1}`}=${v.count}`)
+      .join(", ");
+    return `[enquete] ${poll.q} — ${poll.opts.join(" | ")}${
+      total ? ` · votos (${total}): ${tally}` : " · sem votos"
+    }`;
+  }
+  if (m.type === "image")
+    return `[foto] ${m.mediaUrl || ""}${m.content ? ` — legenda: ${m.content}` : ""}`;
+  if (m.type === "video")
+    return `[vídeo] ${m.mediaUrl || ""}${m.content ? ` — legenda: ${m.content}` : ""}`;
+  if (m.type === "audio") return `[áudio] ${m.mediaUrl || ""}`;
+  if (m.type === "file") return `[documento] ${m.content || ""} — ${m.mediaUrl || ""}`;
+  if (m.type === "location") return `[localização] ${m.content}`;
   return m.content || "";
 };
 
@@ -1364,7 +1397,7 @@ const ChatWindow = ({
   messages: Message[];
   onSendMessage: (
     content: string,
-    type?: "text" | "image" | "audio" | "video" | "location" | "poll",
+    type?: "text" | "image" | "audio" | "video" | "location" | "poll" | "file",
     mediaUrl?: string,
     replyToId?: number,
     ephemeral?: boolean,
@@ -1432,6 +1465,7 @@ const ChatWindow = ({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
+  const docInputRef = useRef<HTMLInputElement>(null);
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -1554,7 +1588,7 @@ const ChatWindow = ({
     // scroll.
     setSearchQuery("");
     setIsSearching(false);
-    setLightboxMedia(null);
+    setLightboxIndex(null);
     setShowScrollBottom(false);
     setShowEmoji(false);
     setShowAttach(false);
@@ -1582,6 +1616,8 @@ const ChatWindow = ({
       progress: number;
       url?: string;
       error?: boolean;
+      /** "doc" (Fase 9): arquivo enviado como mensagem `file`, não como mídia. */
+      kind?: "media" | "doc";
     }[]
   >([]);
   const [recordedAudio, setRecordedAudio] = useState<{
@@ -1590,7 +1626,28 @@ const ChatWindow = ({
     mimeType?: string;
   } | null>(null);
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
-  const [lightboxMedia, setLightboxMedia] = useState<string | null>(null);
+  // Galeria (Fase 9): índice da mídia aberta no visualizador. A lista é a
+  // mídia da conversa em ordem cronológica, para navegar com as setas.
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const chatMedia = useMemo(
+    () =>
+      messages.filter(
+        (m) => (m.type === "image" || m.type === "video") && !m.isDeleted && !!m.mediaUrl,
+      ),
+    [messages],
+  );
+  const lightboxMsg = lightboxIndex != null ? chatMedia[lightboxIndex] : undefined;
+  useEffect(() => {
+    if (lightboxIndex == null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxIndex(null);
+      else if (e.key === "ArrowLeft") setLightboxIndex((i) => (i == null ? i : Math.max(0, i - 1)));
+      else if (e.key === "ArrowRight")
+        setLightboxIndex((i) => (i == null ? i : Math.min(chatMedia.length - 1, i + 1)));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxIndex, chatMedia.length]);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [isSearching, setIsSearching] = useState(false);
@@ -1700,16 +1757,25 @@ const ChatWindow = ({
     }
 
     if (input.trim() || attachments.length > 0) {
-      // Send text message if exists
-      if (input.trim()) {
+      // Com mídia na área, o texto digitado vira legenda da mídia (em vez de
+      // virar uma segunda mensagem). Documentos (Fase 9) levam só o nome.
+      const hasMedia = attachments.some((att) => att.kind !== "doc");
+      const caption = hasMedia ? input.trim() : "";
+      if (input.trim() && !hasMedia) {
+        // Send text message if exists
         onSendMessage(input, undefined, undefined, replyingTo?.id, sendEphemeral);
       }
 
       // Send attachments
       attachments.forEach((att) => {
         if (att.url) {
-          const type = att.file.type.startsWith("video/") ? "video" : "image";
-          onSendMessage("", type, att.url, replyingTo?.id, sendEphemeral);
+          if (att.kind === "doc") {
+            // Documento: content é o nome exibido no balão (Fase 9).
+            onSendMessage(att.file.name, "file", att.url, replyingTo?.id, sendEphemeral);
+          } else {
+            const type = att.file.type.startsWith("video/") ? "video" : "image";
+            onSendMessage(caption, type, att.url, replyingTo?.id, sendEphemeral);
+          }
         }
         URL.revokeObjectURL(att.preview);
       });
@@ -1822,6 +1888,7 @@ const ChatWindow = ({
       file,
       preview: URL.createObjectURL(file),
       progress: 0,
+      kind: "media" as const,
     }));
 
     setAttachments((prev) => [...prev, ...newAttachments]);
@@ -1833,6 +1900,27 @@ const ChatWindow = ({
 
     // Reset input
     if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  // Documentos (Fase 9): mesmo pipeline de upload, mas vira mensagem `file`.
+  const handleDocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    const newAttachments = Array.from(files).map((file) => ({
+      id: Math.random().toString(36).substring(7),
+      file,
+      preview: "",
+      progress: 0,
+      kind: "doc" as const,
+    }));
+
+    setAttachments((prev) => [...prev, ...newAttachments]);
+    newAttachments.forEach((att) => {
+      uploadFile(att);
+    });
+
+    if (docInputRef.current) docInputRef.current.value = "";
   };
 
   const uploadFile = (attachment: { id: string; file: File }) => {
@@ -2288,30 +2376,78 @@ const ChatWindow = ({
         isDarkMode ? "bg-gray-900" : "bg-[#efeae2]",
       )}
     >
-      {/* Lightbox Modal */}
+      {/* Galeria de mídia (Fase 9): visualizador com navegação entre as
+          fotos e vídeos da conversa (botões e setas do teclado). */}
       <AnimatePresence>
-        {lightboxMedia && (
+        {lightboxMsg && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             className="fixed inset-0 z-[100] bg-black/90 flex items-center justify-center p-4 backdrop-blur-sm"
-            onClick={() => setLightboxMedia(null)}
+            onClick={() => setLightboxIndex(null)}
           >
             <button
-              className="absolute top-4 right-4 text-white/70 hover:text-white p-2 rounded-full hover:bg-white/10 transition-colors"
-              onClick={() => setLightboxMedia(null)}
+              className="absolute top-4 right-4 text-white/70 hover:text-white p-2 rounded-full hover:bg-white/10 transition-colors z-10"
+              onClick={() => setLightboxIndex(null)}
             >
               <X size={32} />
             </button>
-            <motion.img
+            <div className="absolute top-4 left-1/2 -translate-x-1/2 text-white/80 text-sm font-medium bg-black/40 px-3 py-1 rounded-full">
+              {(lightboxIndex ?? 0) + 1} / {chatMedia.length}
+            </div>
+            {lightboxIndex != null && lightboxIndex > 0 && (
+              <button
+                className="absolute left-2 top-1/2 -translate-y-1/2 text-white/70 hover:text-white p-3 rounded-full hover:bg-white/10 transition-colors z-10"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLightboxIndex((i) => (i == null ? i : Math.max(0, i - 1)));
+                }}
+                title="Mídia anterior"
+              >
+                <ChevronLeft size={36} />
+              </button>
+            )}
+            {lightboxIndex != null && lightboxIndex < chatMedia.length - 1 && (
+              <button
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-white/70 hover:text-white p-3 rounded-full hover:bg-white/10 transition-colors z-10"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLightboxIndex((i) => (i == null ? i : Math.min(chatMedia.length - 1, i + 1)));
+                }}
+                title="Próxima mídia"
+              >
+                <ChevronRight size={36} />
+              </button>
+            )}
+            <motion.div
+              key={lightboxMsg.id}
               initial={{ scale: 0.9, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.9, opacity: 0 }}
-              src={lightboxMedia}
-              className="max-w-full max-h-[90vh] object-contain rounded-lg shadow-2xl"
+              className="relative max-w-full max-h-[90vh] flex items-center justify-center"
               onClick={(e) => e.stopPropagation()}
-            />
+            >
+              {lightboxMsg.type === "video" ? (
+                <video
+                  src={lightboxMsg.mediaUrl}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="max-w-full max-h-[80vh] object-contain rounded-lg shadow-2xl bg-black"
+                />
+              ) : (
+                <img
+                  src={lightboxMsg.mediaUrl}
+                  className="max-w-full max-h-[80vh] object-contain rounded-lg shadow-2xl"
+                />
+              )}
+              {lightboxMsg.content && (
+                <div className="absolute -bottom-8 left-1/2 -translate-x-1/2 text-white/90 text-sm bg-black/50 px-4 py-2 rounded-lg max-w-[80%] text-center">
+                  {lightboxMsg.content}
+                </div>
+              )}
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
@@ -2871,23 +3007,7 @@ const ChatWindow = ({
                         const body = all
                           .map((m) => {
                             const when = formatSP(m.timestamp, "dd/MM/yyyy HH:mm");
-                            const poll = m.type === "poll" ? parsePoll(m.content) : null;
-                            const text = m.isDeleted
-                              ? "[mensagem apagada]"
-                              : poll
-                                ? `[enquete] ${poll.q} — ${poll.opts.join(" | ")}`
-                                : m.type === "text"
-                                  ? m.content
-                                  : m.type === "image"
-                                    ? `[foto] ${m.mediaUrl || ""}`
-                                    : m.type === "video"
-                                      ? `[vídeo] ${m.mediaUrl || ""}`
-                                      : m.type === "audio"
-                                        ? `[áudio] ${m.mediaUrl || ""}`
-                                        : m.type === "location"
-                                          ? `[localização] ${m.content}`
-                                          : m.content || "";
-                            return `[${when}] ${m.sender}: ${text}`;
+                            return `[${when}] ${m.sender}: ${exportTextFor(m)}`;
                           })
                           .join("\n");
                         const blob = new Blob([header + body], {
@@ -2962,19 +3082,7 @@ const ChatWindow = ({
               <div className="text-[11px] font-semibold text-emerald-600 truncate">
                 {pinned.sender}
               </div>
-              <div className="text-xs truncate opacity-80">
-                {pinned.type === "text" || pinned.type === "poll"
-                  ? messagePreviewText(pinned)
-                  : pinned.type === "image"
-                    ? "📷 Foto"
-                    : pinned.type === "video"
-                      ? "📹 Vídeo"
-                      : pinned.type === "audio"
-                        ? "🎵 Áudio"
-                        : pinned.type === "location"
-                          ? "📍 Localização"
-                          : "Mídia"}
-              </div>
+              <div className="text-xs truncate opacity-80">{messagePreviewText(pinned)}</div>
             </div>
           </div>
         );
@@ -3287,7 +3395,9 @@ const ChatWindow = ({
                           className="rounded-md max-w-full h-auto cursor-pointer hover:opacity-95 transition-opacity"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (!isSelectionMode) setLightboxMedia(msg.mediaUrl);
+                            if (isSelectionMode) return;
+                            const idx = chatMedia.findIndex((m) => m.id === msg.id);
+                            if (idx >= 0) setLightboxIndex(idx);
                           }}
                         />
                         {msg.content && <p className="mt-1">{msg.content}</p>}
@@ -3308,6 +3418,28 @@ const ChatWindow = ({
                     ) : msg.type === "audio" ? (
                       <div className="mb-1">
                         <audio controls src={msg.mediaUrl} className="max-w-[200px] h-10" />
+                      </div>
+                    ) : msg.type === "file" ? (
+                      // Documento (Fase 9): balão com nome + download. O
+                      // servidor serve com Content-Disposition: attachment.
+                      <div className="mb-1">
+                        <a
+                          href={msg.mediaUrl}
+                          download
+                          onClick={(e) => e.stopPropagation()}
+                          className="flex items-center gap-2 bg-white/70 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 hover:bg-white dark:hover:bg-gray-600 transition-colors max-w-[260px]"
+                        >
+                          <FileText size={20} className="text-orange-500 shrink-0" />
+                          <span className="min-w-0 flex-1">
+                            <span className="block text-sm font-medium truncate">
+                              {msg.content || "Arquivo"}
+                            </span>
+                            <span className="block text-[10px] opacity-60">
+                              Documento · toque para baixar
+                            </span>
+                          </span>
+                          <Download size={16} className="opacity-60 shrink-0" />
+                        </a>
                       </div>
                     ) : msg.type === "location" ? (
                       <div className="mb-1">
@@ -3727,6 +3859,18 @@ const ChatWindow = ({
                     <div
                       className="flex items-center gap-3 p-2 hover:bg-gray-50 rounded-lg cursor-pointer transition-colors"
                       onClick={() => {
+                        docInputRef.current?.click();
+                        setShowAttach(false);
+                      }}
+                    >
+                      <div className="w-8 h-8 rounded-full bg-orange-100 flex items-center justify-center text-orange-600">
+                        <FileText size={16} />
+                      </div>
+                      <span className="text-sm font-medium text-gray-700">Documento</span>
+                    </div>
+                    <div
+                      className="flex items-center gap-3 p-2 hover:bg-gray-50 rounded-lg cursor-pointer transition-colors"
+                      onClick={() => {
                         cameraInputRef.current?.click();
                         setShowAttach(false);
                       }}
@@ -3802,6 +3946,13 @@ const ChatWindow = ({
               accept="image/*,video/*"
               capture="environment"
               onChange={handleFileUpload}
+            />
+            <input
+              type="file"
+              ref={docInputRef}
+              className="hidden"
+              accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain,text/csv,application/zip"
+              onChange={handleDocUpload}
             />
 
             <div className="flex-1 flex flex-col gap-2">
@@ -4008,6 +4159,8 @@ const ChatWindow = ({
                     <span className="text-xs text-gray-500 font-medium">
                       {attachments.length} anexo
                       {attachments.length > 1 ? "s" : ""}
+                      {attachments.some((a) => a.kind !== "doc") &&
+                        " · o texto digitado vira legenda"}
                     </span>
                     <button
                       onClick={clearAttachments}
@@ -4019,7 +4172,14 @@ const ChatWindow = ({
                   <div className="flex gap-2 overflow-x-auto">
                     {attachments.map((att) => (
                       <div key={att.id} className="relative w-24 h-24 flex-shrink-0 group">
-                        {att.file.type.startsWith("video/") ? (
+                        {att.kind === "doc" ? (
+                          <div className="w-full h-full flex flex-col items-center justify-center gap-1 rounded-lg border border-gray-200 bg-gray-50 dark:bg-gray-700 dark:border-gray-600 p-2">
+                            <FileText size={22} className="text-orange-500" />
+                            <span className="text-[9px] leading-tight text-center text-gray-600 dark:text-gray-300 break-all line-clamp-2">
+                              {att.file.name}
+                            </span>
+                          </div>
+                        ) : att.file.type.startsWith("video/") ? (
                           <video
                             src={att.preview}
                             className="w-full h-full object-cover rounded-lg border border-gray-200"
@@ -5618,6 +5778,75 @@ const UserProfileModal = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const coverInputRef = useRef<HTMLInputElement>(null);
 
+  // --- Fase 11: centro de permissões (navegador) ----------------------------
+  const [permStatus, setPermStatus] = useState<Record<string, string>>({
+    camera: "…",
+    microphone: "…",
+    notifications: "…",
+  });
+  const [testStream, setTestStream] = useState<MediaStream | null>(null);
+  const [permMsg, setPermMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const testVideoRef = useRef<HTMLVideoElement>(null);
+
+  const queryPermission = async (name: PermissionName): Promise<string> => {
+    try {
+      const status = await navigator.permissions.query({ name });
+      return status.state;
+    } catch {
+      return "unsupported";
+    }
+  };
+
+  const refreshPermissions = async () => {
+    const [camera, microphone, notifications] = await Promise.all([
+      queryPermission("camera"),
+      queryPermission("microphone"),
+      queryPermission("notifications"),
+    ]);
+    setPermStatus({ camera, microphone, notifications });
+  };
+
+  useEffect(() => {
+    if (isOpen) {
+      void refreshPermissions();
+    } else if (testStream) {
+      // Modal fechou com o teste ativo: libera câmera/microfone.
+      testStream.getTracks().forEach((t) => t.stop());
+      setTestStream(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (testVideoRef.current && testStream) testVideoRef.current.srcObject = testStream;
+  }, [testStream]);
+
+  const startDeviceTest = async () => {
+    setPermMsg(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      setTestStream(stream);
+      void refreshPermissions();
+    } catch (err: any) {
+      const name = err?.name;
+      setPermMsg({
+        ok: false,
+        text:
+          name === "NotAllowedError" || name === "PermissionDeniedError"
+            ? "Permissão negada. Libere o acesso (guia abaixo) e tente de novo."
+            : name === "NotFoundError"
+              ? "Nenhuma câmera/microfone encontrada neste dispositivo."
+              : `Falha no teste: ${err?.message || err}`,
+      });
+    }
+  };
+
+  const stopDeviceTest = () => {
+    if (testStream) testStream.getTracks().forEach((t) => t.stop());
+    setTestStream(null);
+    void refreshPermissions();
+  };
+
   useEffect(() => {
     if (isOpen && currentUser) {
       setBio(currentUser.bio || "");
@@ -5722,6 +5951,22 @@ const UserProfileModal = ({
     "w-11 h-6 rounded-full transition-colors relative shrink-0 cursor-pointer disabled:opacity-50";
   const knobCls =
     "absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full transition-transform shadow";
+  const permLabel = (state: string) =>
+    state === "granted"
+      ? "Permitida"
+      : state === "denied"
+        ? "Bloqueada"
+        : state === "prompt"
+          ? "Perguntar ao usar"
+          : state === "unsupported"
+            ? "Não suportado"
+            : "…";
+  const permColor = (state: string) =>
+    state === "granted"
+      ? "text-emerald-600 bg-emerald-50 dark:bg-emerald-950"
+      : state === "denied"
+        ? "text-red-600 bg-red-50 dark:bg-red-950"
+        : "text-amber-600 bg-amber-50 dark:bg-amber-950";
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
@@ -5881,6 +6126,69 @@ const UserProfileModal = ({
                   />
                 </button>
               </label>
+            </div>
+
+            {/* Permissões do dispositivo (Fase 11) */}
+            <div className="border-t border-gray-100 dark:border-gray-700 pt-4 space-y-3">
+              <h3 className="text-sm font-bold text-gray-700 dark:text-gray-300">
+                Permissões do dispositivo
+              </h3>
+              <ul className="space-y-2">
+                {[
+                  { key: "camera", label: "Câmera" },
+                  { key: "microphone", label: "Microfone" },
+                  { key: "notifications", label: "Notificações" },
+                ].map((p) => (
+                  <li key={p.key} className="flex items-center justify-between gap-3">
+                    <span className="text-sm text-gray-600 dark:text-gray-300">{p.label}</span>
+                    <span
+                      className={cn(
+                        "text-xs font-semibold px-2 py-0.5 rounded-full",
+                        permColor(permStatus[p.key]),
+                      )}
+                    >
+                      {permLabel(permStatus[p.key])}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {testStream ? (
+                <video
+                  ref={testVideoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                  className="w-full rounded-xl bg-black aspect-video object-cover"
+                />
+              ) : null}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={startDeviceTest}
+                  className="flex-1 border border-emerald-500 text-emerald-600 dark:text-emerald-400 py-2 rounded-xl text-sm font-bold hover:bg-emerald-50 dark:hover:bg-emerald-950 transition-all"
+                >
+                  {testStream ? "Testando…" : "Testar câmera e microfone"}
+                </button>
+                {testStream && (
+                  <button
+                    type="button"
+                    onClick={stopDeviceTest}
+                    className="px-3 border border-gray-200 dark:border-gray-600 rounded-xl text-sm text-gray-500 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-900 transition-all"
+                  >
+                    Parar
+                  </button>
+                )}
+              </div>
+              {permMsg && (
+                <p className={cn("text-xs", permMsg.ok ? "text-emerald-600" : "text-red-500")}>
+                  {permMsg.text}
+                </p>
+              )}
+              <p className="text-xs text-gray-400 dark:text-gray-500">
+                Liberando: clique no ícone da barra de endereço → Permitir; no Windows, em
+                Configurações → Privacidade → Câmera/Microfone; no Brave, relaxe os Shields deste
+                site. Notificações: mesmo ícone → Notificações → Permitir.
+              </p>
             </div>
 
             <div className="pt-1">
@@ -7349,7 +7657,7 @@ export default function App() {
 
   const sendMessage = async (
     content: string,
-    type: "text" | "image" | "audio" | "location" | "video" | "poll" = "text",
+    type: "text" | "image" | "audio" | "location" | "video" | "poll" | "file" = "text",
     mediaUrl?: string,
     replyToId?: number,
     ephemeral = false,

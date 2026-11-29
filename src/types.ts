@@ -4,7 +4,7 @@ export interface Message {
   content: string;
   timestamp: string;
   chatId: string;
-  type?: "text" | "image" | "audio" | "location" | "video" | "poll";
+  type?: "text" | "image" | "audio" | "location" | "video" | "poll" | "file";
   mediaUrl?: string;
   status?: "sent" | "delivered" | "read";
   readTimestamp?: string;
@@ -25,7 +25,7 @@ export interface Message {
     id: number;
     sender: string;
     content: string;
-    type?: "text" | "image" | "audio" | "location" | "video" | "poll";
+    type?: "text" | "image" | "audio" | "location" | "video" | "poll" | "file";
   };
 }
 

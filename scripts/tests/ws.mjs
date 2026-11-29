@@ -699,6 +699,51 @@ const main = async () => {
     guest2.ws.close();
   }
 
+  // F9. Documento chega como `file` com o nome saneado; legenda de mídia
+  // chega no `content` da imagem.
+  adminWs.events.length = 0;
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: {
+        chatId: msgGroupId,
+        content: "../../notas f9.pdf",
+        type: "file",
+        mediaUrl: "/uploads/f9.pdf",
+      },
+    }),
+  );
+  let f9ev = await waitFor(memberWs.events, "chat_message");
+  check(
+    "F9: mensagem file entregue com nome saneado",
+    !!f9ev &&
+      f9ev.payload.type === "file" &&
+      f9ev.payload.content === ".._.._notas f9.pdf" &&
+      f9ev.payload.mediaUrl === "/uploads/f9.pdf",
+    JSON.stringify(f9ev && { t: f9ev.payload.type, c: f9ev.payload.content }),
+  );
+
+  adminWs.events.length = 0;
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: {
+        chatId: msgGroupId,
+        content: "legenda da foto f9",
+        type: "image",
+        mediaUrl: "/uploads/f9.webp",
+      },
+    }),
+  );
+  f9ev = await waitFor(memberWs.events, "chat_message");
+  check(
+    "F9: legenda chega no content da imagem",
+    !!f9ev && f9ev.payload.type === "image" && f9ev.payload.content === "legenda da foto f9",
+    JSON.stringify(f9ev && { t: f9ev.payload.type, c: f9ev.payload.content }),
+  );
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });

@@ -47,7 +47,23 @@ const MIME_EXTENSIONS: Record<string, string> = {
   "audio/ogg": ".ogg",
   "audio/wav": ".wav",
   "audio/x-wav": ".wav",
+  // Documentos (Fase 9): só formatos que o navegador baixa, nunca renderiza
+  // como página — o extensão vem do MIME validado no fileFilter.
+  "application/pdf": ".pdf",
+  "application/msword": ".doc",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/vnd.ms-excel": ".xls",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "application/vnd.ms-powerpoint": ".ppt",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+  "text/plain": ".txt",
+  "text/csv": ".csv",
+  "application/zip": ".zip",
 };
+
+// Extensões servidas como download (nunca exibidas inline): qualquer formato
+// que possa conter script ou markup fica Content-Disposition: attachment.
+const ATTACHMENT_EXT = /\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)$/i;
 
 // Rate limiting em memória (sem dependência externa). Limita por IP+rota para
 // conter brute-force em login/register e abuso de upload sem afetar testes.
@@ -106,9 +122,10 @@ const upload = multer({
   limits: { fileSize: MAX_UPLOAD_BYTES },
   fileFilter: (_req, file, cb) => {
     // Only real media types are accepted. SVG (and HTML) are rejected because
-    // they can execute scripts when served from the app origin.
+    // they can execute scripts when served from the app origin. Documentos
+    // (Fase 9) entram junto: o navegador baixa, não renderiza.
     const allowed =
-      /^(image\/(jpeg|png|gif|webp|avif|heic|heif)|video\/(mp4|webm|quicktime)|audio\/(webm|mpeg|mp4|ogg|wav|x-wav))/i;
+      /^(image\/(jpeg|png|gif|webp|avif|heic|heif)|video\/(mp4|webm|quicktime)|audio\/(webm|mpeg|mp4|ogg|wav|x-wav)|application\/(pdf|zip|msword|vnd\.openxmlformats-officedocument\.wordprocessingml\.document|vnd\.ms-excel|vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet|vnd\.ms-powerpoint|vnd\.openxmlformats-officedocument\.presentationml\.presentation)|text\/(plain|csv))/i;
     if (allowed.test(file.mimetype)) {
       cb(null, true);
       return;
@@ -498,9 +515,9 @@ function messagePreview(msg: any): string {
   if (msg.is_deleted) return "🚫 Mensagem apagada";
   switch (msg.type) {
     case "image":
-      return "📷 Foto";
+      return msg.content ? `📷 ${String(msg.content).slice(0, 60)}` : "📷 Foto";
     case "video":
-      return "📹 Vídeo";
+      return msg.content ? `📹 ${String(msg.content).slice(0, 60)}` : "📹 Vídeo";
     case "audio":
       return "🎵 Áudio";
     case "location":
@@ -511,6 +528,8 @@ function messagePreview(msg: any): string {
       } catch {
         return "📊 Enquete";
       }
+    case "file":
+      return `📎 ${msg.content || "Arquivo"}`;
     default:
       return msg.content || "";
   }
@@ -719,8 +738,14 @@ async function startServer() {
   app.use(
     "/uploads",
     express.static(uploadDir, {
-      setHeaders: (res) => {
+      setHeaders: (res, filePath) => {
         res.setHeader("X-Content-Type-Options", "nosniff");
+        // Documentos (Fase 9): sempre download, nunca exibido inline.
+        const base = path.basename(String(filePath));
+        if (ATTACHMENT_EXT.test(base)) {
+          const clean = base.replace(/^\d{13}-[a-z0-9]{6}-/, "").replace(/["\\]/g, "_");
+          res.setHeader("Content-Disposition", `attachment; filename="${clean}"`);
+        }
       },
     }),
   );
@@ -2596,14 +2621,23 @@ async function startServer() {
             return;
           }
 
-          const allowedTypes = ["text", "image", "audio", "location", "video", "poll"];
+          const allowedTypes = ["text", "image", "audio", "location", "video", "poll", "file"];
           const type = allowedTypes.includes(payload.type) ? payload.type : "text";
-          const content = typeof payload.content === "string" ? payload.content.slice(0, 5000) : "";
+          let content = typeof payload.content === "string" ? payload.content.slice(0, 5000) : "";
           const mediaUrl =
             typeof payload.mediaUrl === "string" ? payload.mediaUrl.slice(0, 2000) : null;
           if (type === "text" && !content.trim()) return;
           if (type === "location" && !content.trim() && !mediaUrl) return;
           if (type !== "text" && type !== "location" && type !== "poll" && !mediaUrl) return;
+          // Documento (Fase 9): content é o nome do arquivo exibido no balão.
+          // O nome vem do cliente — sem separadores de caminho, aspas ou controle.
+          if (type === "file") {
+            content = content
+              .replace(/[\\"/\x00-\x1f]/g, "_")
+              .trim()
+              .slice(0, 200);
+            if (!content) content = "arquivo";
+          }
           // Localização vira <a href> no cliente: aceitar apenas http(s) para
           // bloquear javascript:/data: e outros esquemas perigosos.
           if (
@@ -2635,10 +2669,19 @@ async function startServer() {
             }
           }
 
-          // Mensagem efêmera: TTL de 24h — o sweep apaga e notifica todo mundo.
+          // Mensagem efêmera: TTL escolhido pelo cliente (whitelist em segundos:
+          // 1m, 5m, 30m, 1h, 2h, 3h, 6h, 12h, 24h). Valor fora da whitelist ou
+          // ausente → default de 24h (compatível com clientes antigos que mandam
+          // só `ephemeral: true`). O sweep apaga e notifica todo mundo.
+          const EPHEMERAL_TTLS = [60, 300, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
           let expiresAt: string | null = null;
           if (payload.ephemeral === true) {
-            expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+            const ttl =
+              typeof payload.ephemeralTtl === "number" &&
+              EPHEMERAL_TTLS.includes(payload.ephemeralTtl)
+                ? payload.ephemeralTtl
+                : 86400;
+            expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
           }
 
           let replyToId: number | null = null;
