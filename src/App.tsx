@@ -354,12 +354,12 @@ const ChatList = ({
   return (
     <div className="flex flex-col h-full bg-white border-r border-gray-200 dark:bg-gray-900 dark:border-gray-700">
       {/* Sidebar Header */}
-      <div className="flex items-center justify-between p-4 bg-gray-50 border-b border-gray-200 dark:bg-gray-800 dark:border-gray-700">
+      <div className="flex items-center justify-between gap-2 p-4 overflow-hidden bg-gray-50 border-b border-gray-200 dark:bg-gray-800 dark:border-gray-700">
         <div
-          className="flex items-center gap-3 cursor-pointer hover:bg-gray-200 p-1.5 rounded-lg transition-colors"
+          className="flex items-center gap-3 min-w-0 cursor-pointer hover:bg-gray-200 p-1.5 rounded-lg transition-colors"
           onClick={onProfileClick}
         >
-          <div className="w-10 h-10 rounded-full bg-gray-300 flex items-center justify-center overflow-hidden">
+          <div className="w-10 h-10 rounded-full bg-gray-300 flex items-center justify-center overflow-hidden shrink-0">
             {currentUser?.avatar ? (
               <img
                 src={currentUser.avatar}
@@ -370,9 +370,11 @@ const ChatList = ({
               <User className="text-gray-600" size={24} />
             )}
           </div>
-          <span className="font-semibold text-sm">{currentUser?.username}</span>
+          <span className="font-semibold text-sm truncate">{currentUser?.username}</span>
         </div>
-        <div className="flex gap-2 sm:gap-3 text-gray-500">
+        {/* Botões da barra: shrink-0 + gaps menores no mobile para não
+            estourar a lateral em telas estreitas (app Android). */}
+        <div className="flex items-center gap-0.5 sm:gap-2 shrink-0 text-gray-500">
           <button
             onClick={onNewChatClick}
             title="Nova Conversa"
@@ -2619,7 +2621,7 @@ const ChatWindow = ({
   return (
     <div
       className={cn(
-        "flex-1 flex flex-col h-full relative overflow-hidden transition-colors duration-300",
+        "flex-1 min-w-0 flex flex-col h-full relative overflow-hidden transition-colors duration-300",
         isDarkMode ? "bg-gray-900" : "bg-[#efeae2]",
       )}
     >
@@ -2915,7 +2917,7 @@ const ChatWindow = ({
       ) : (
         <div
           className={cn(
-            "flex items-center justify-between p-3 border-b z-10 shadow-sm transition-colors duration-300",
+            "flex items-center justify-between gap-2 p-3 border-b z-10 shadow-sm transition-colors duration-300 overflow-hidden",
             isDarkMode ? "bg-gray-800 border-gray-700" : "bg-gray-50 border-gray-200",
           )}
         >
@@ -6924,6 +6926,34 @@ const UserProfileModal = ({
               )}
             </div>
 
+            {/* Fase 4: acesso permanente ao APK — visível só em navegador
+                Android (o app nativo já é o app, e desktop não recebe oferta). */}
+            {isAndroidWeb() && (
+              <div className="rounded-xl border border-gray-100 dark:border-gray-700 p-3 space-y-2">
+                <p className="text-sm font-semibold text-gray-700 dark:text-gray-200 flex items-center gap-1.5">
+                  <Smartphone size={15} className="text-emerald-600" />
+                  Aplicativo InstantBR
+                </p>
+                <div className="flex items-center justify-between gap-3 rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-700 px-3 py-2">
+                  <p className="text-xs text-gray-500 dark:text-gray-400 min-w-0">
+                    Instale o app nativo para receber notificações com o site fechado.
+                  </p>
+                  <a
+                    href="/app.apk"
+                    download
+                    onClick={() => {
+                      try {
+                        localStorage.setItem("instantbr.apk.installed", String(Date.now()));
+                      } catch {}
+                    }}
+                    className="shrink-0 text-xs font-semibold text-emerald-600 hover:underline"
+                  >
+                    Baixar APK
+                  </a>
+                </div>
+              </div>
+            )}
+
             {/* Dispositivos conectados */}
             <div className="rounded-xl border border-gray-100 dark:border-gray-700 p-3 space-y-2">
               <div className="flex items-center justify-between gap-3">
@@ -6948,10 +6978,10 @@ const UserProfileModal = ({
                   >
                     <Smartphone size={16} className="text-gray-400 shrink-0" />
                     <div className="min-w-0 flex-1">
-                      <p className="text-xs font-medium text-gray-700 dark:text-gray-200 truncate">
-                        {s.device}
+                      <p className="text-xs font-medium text-gray-700 dark:text-gray-200 flex items-center min-w-0">
+                        <span className="truncate">{s.device}</span>
                         {s.current && (
-                          <span className="ml-1.5 text-emerald-600 font-semibold">
+                          <span className="ml-1.5 text-emerald-600 font-semibold shrink-0 whitespace-nowrap">
                             · este dispositivo
                           </span>
                         )}
@@ -7261,6 +7291,13 @@ const ContactListModal = ({
   );
 };
 
+/** Fase 4: navegador Android fora do app InstantBR — é o único público que
+ *  deve receber a oferta de instalar o APK (o próprio app nativo não). */
+const isAndroidWeb = () =>
+  !isNative() &&
+  /Android/i.test(navigator.userAgent) &&
+  !/iPhone|iPad|iPod/i.test(navigator.userAgent);
+
 export default function App() {
   const [currentUser, setCurrentUser] = useState<any>(null);
 
@@ -7306,6 +7343,30 @@ export default function App() {
   const [contactJoined, setContactJoined] = useState<{ username: string; avatar?: string } | null>(
     null,
   );
+  // Fase 4: oferta do app Android (InstantBR) — só em navegador Android e
+  // nunca dentro do próprio app nativo. "snooze" guarda o "depois" (7 dias)
+  // e "installed" evita oferecer de novo depois do download.
+  const [apkInfo, setApkInfo] = useState<{ version: string; size: number } | null>(null);
+  useEffect(() => {
+    if (!currentUser || !isAndroidWeb()) return;
+    try {
+      if (localStorage.getItem("instantbr.apk.installed")) return;
+      const snooze = Number(localStorage.getItem("instantbr.apk.snooze") || 0);
+      if (snooze && Date.now() - snooze < 7 * 86_400_000) return;
+    } catch {
+      return;
+    }
+    let alive = true;
+    fetch("/api/app/info")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (alive && d?.available) setApkInfo({ version: d.version, size: d.size });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [currentUser]);
   const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => loadNotificationPrefs());
   const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
   const [isConnected, setIsConnected] = useState(true);
@@ -9536,7 +9597,10 @@ export default function App() {
 
             <div
               className={cn(
-                "flex-1 h-full transition-all duration-300",
+                // min-w-0: sem ele o flex item não encolhe abaixo do
+                // min-content (516px no mobile) e os botões do cabeçalho
+                // estouram para fora da tela no app Android.
+                "flex-1 min-w-0 h-full transition-all duration-300",
                 isSidebarOpen && "hidden md:flex",
               )}
             >
@@ -10114,6 +10178,57 @@ export default function App() {
               <X size={16} />
             </button>
           </div>
+        )}
+
+        {/* Fase 4: faixa "instale o app InstantBR" — só em navegador Android,
+            no topo para não cobrir o compositor nem o teclado. */}
+        {apkInfo && (
+          <motion.div
+            initial={{ y: -56, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            transition={{ type: "spring", stiffness: 400, damping: 32 }}
+            className="fixed top-0 inset-x-0 z-[95] bg-emerald-600 text-white shadow-lg"
+          >
+            <div className="flex items-center gap-2.5 px-3 py-2.5 max-w-3xl mx-auto">
+              <div className="w-9 h-9 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+                <Smartphone size={18} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-[13px] font-semibold leading-tight truncate">
+                  Instale o InstantBR no seu celular
+                </p>
+                <p className="text-[11px] text-white/75 truncate">
+                  App nativo · v{apkInfo.version} · {formatBytes(apkInfo.size)} · notificações
+                  sempre ativas
+                </p>
+              </div>
+              <a
+                href="/app.apk"
+                download
+                onClick={() => {
+                  try {
+                    localStorage.setItem("instantbr.apk.installed", String(Date.now()));
+                  } catch {}
+                  setApkInfo(null);
+                }}
+                className="shrink-0 bg-white text-emerald-700 text-xs font-bold px-3.5 py-2 rounded-lg hover:bg-emerald-50 transition-colors"
+              >
+                Instalar
+              </a>
+              <button
+                onClick={() => {
+                  try {
+                    localStorage.setItem("instantbr.apk.snooze", String(Date.now()));
+                  } catch {}
+                  setApkInfo(null);
+                }}
+                title="Talvez depois"
+                className="shrink-0 p-1.5 rounded-full text-white/80 hover:text-white hover:bg-white/10"
+              >
+                <X size={18} />
+              </button>
+            </div>
+          </motion.div>
         )}
       </div>
     </MotionConfig>

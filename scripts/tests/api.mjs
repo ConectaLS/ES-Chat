@@ -1362,6 +1362,39 @@ const main = async () => {
     check("F12: códigos de recuperação", false, err.message);
   }
 
+  /* ---------------- Fase 4: aplicativo Android (InstantBR) ---------------- */
+  try {
+    // Rota é pública (antes do requireAuth): o banner precisa consultar sem token.
+    const info = await req("/api/app/info");
+    check(
+      "F4: /api/app/info público e descreve o APK",
+      info.status === 200 &&
+        info.data?.platform === "android" &&
+        info.data?.url === "/app.apk" &&
+        typeof info.data?.version === "string" &&
+        typeof info.data?.size === "number",
+      JSON.stringify(info.data || info.status),
+    );
+    check(
+      "F4: /api/app/info reporta o APK disponível",
+      info.data?.available === true,
+      `${JSON.stringify(info.data || info.status)} (rode: npm run apk)`,
+    );
+
+    const apk = await fetch(`${BASE}/app.apk`);
+    const cd = apk.headers.get("content-disposition") || "";
+    const len = Number(apk.headers.get("content-length") || 0);
+    check(
+      "F4: GET /app.apk entrega o arquivo (200 + attachment)",
+      apk.status === 200 && cd.includes("attachment") && /\.apk"/i.test(cd) && len > 0,
+      JSON.stringify({ status: apk.status, cd, len }),
+    );
+    // Aborta depois dos headers: não precisa baixar os ~3,4 MB.
+    await apk.body?.cancel();
+  } catch (err) {
+    check("F4: app Android", false, err.message);
+  }
+
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
 
   // Limpa os usuários criados pela suíte: o banco fica só com contas reais.

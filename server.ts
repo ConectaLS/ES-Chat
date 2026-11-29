@@ -1279,6 +1279,49 @@ async function startServer() {
     });
   });
 
+  /* ---------------------- App Android (InstantBR) ------------------------ */
+  // Fase 4: o APK é gerado por `npm run apk` e fica em dist-android/ (não
+  // versionado). Servimos o binário público e um /api/app/info com versão,
+  // tamanho e disponibilidade, para o banner "instale o app" decidir o que
+  // oferecer. Ambos ficam ANTES do requireAuth de propósito.
+
+  const APK_VERSION = "1.0.0";
+  const apkFile = path.join(__dirname, "dist-android", `InstantBR-${APK_VERSION}.apk`);
+
+  const apkStat = () => {
+    try {
+      const st = fs.statSync(apkFile);
+      return st.isFile() ? { size: st.size, mtime: st.mtime.toISOString() } : null;
+    } catch {
+      return null;
+    }
+  };
+
+  app.get("/app.apk", (_req, res) => {
+    const st = apkStat();
+    if (!st) {
+      return res
+        .status(404)
+        .type("text/plain")
+        .send("APK indisponível neste servidor. Gere com: npm run apk\n");
+    }
+    res.download(apkFile, `InstantBR-${APK_VERSION}.apk`, (err) => {
+      if (err && !res.headersSent) res.status(500).end();
+    });
+  });
+
+  app.get("/api/app/info", (_req, res) => {
+    const st = apkStat();
+    res.json({
+      platform: "android",
+      version: APK_VERSION,
+      url: "/app.apk",
+      available: !!st,
+      size: st ? st.size : 0,
+      updatedAt: st ? st.mtime : null,
+    });
+  });
+
   // Every API route below requires a valid token.
   app.use("/api", requireAuth);
 
