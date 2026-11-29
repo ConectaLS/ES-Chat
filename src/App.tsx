@@ -1356,6 +1356,9 @@ const ChatWindow = ({
   onOpenGroupInfo,
   isMuted,
   onToggleMute,
+  hasMore,
+  onLoadOlder,
+  onSearchServer,
 }: {
   chat: Chat | null;
   messages: Message[];
@@ -1386,6 +1389,12 @@ const ChatWindow = ({
   onOpenGroupInfo: () => void;
   isMuted: boolean;
   onToggleMute: () => void;
+  /** Fase 8: true se há mensagens mais antigas acima da página carregada. */
+  hasMore?: boolean;
+  /** Carrega a página anterior; o ChatWindow compensa o scroll do prepend. */
+  onLoadOlder?: () => Promise<boolean> | boolean | void;
+  /** Busca server-side (FTS5) — os resultados entram em `messages`. */
+  onSearchServer?: (q: string) => Promise<void> | void;
 }) => {
   const [isDarkMode, setIsDarkMode] = useState(() => {
     try {
@@ -1598,6 +1607,40 @@ const ChatWindow = ({
     return messages.filter((m) => m.content?.toLowerCase().includes(searchQuery.toLowerCase()));
   }, [messages, searchQuery]);
 
+  // Fase 8: paginação do histórico — a altura antes do prepend fica guardada
+  // para o effect de mensagens compensar o scrollTop (sem pular para o fim).
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const pendingPrependRef = useRef<number | null>(null);
+  const loadingOlderUiRef = useRef(false);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+
+  const handleLoadOlder = async () => {
+    if (!onLoadOlder || !hasMore || loadingOlderUiRef.current) return;
+    loadingOlderUiRef.current = true;
+    setIsLoadingOlder(true);
+    try {
+      const el = scrollContainerRef.current;
+      pendingPrependRef.current = el ? el.scrollHeight : null;
+      const changed = await onLoadOlder();
+      // Nada prependou (falha/limite): descarta a compensação pendente para
+      // não deslocar o scroll na próxima mensagem que chegar.
+      if (changed === false) pendingPrependRef.current = null;
+    } finally {
+      loadingOlderUiRef.current = false;
+      setIsLoadingOlder(false);
+    }
+  };
+
+  // Fase 8: com histórico paginado, o filtro local sozinho não acha o que
+  // está fora da página — busca no servidor (FTS5) e deixa os resultados
+  // entrarem em `messages` (o useMemo de highlight passa a enxergá-los).
+  useEffect(() => {
+    if (!onSearchServer || !searchQuery || searchQuery.trim().length < 2) return;
+    const t = setTimeout(() => void onSearchServer(searchQuery), 400);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery]);
+
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   };
@@ -1606,9 +1649,21 @@ const ChatWindow = ({
     const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
     const isNearBottom = scrollHeight - scrollTop - clientHeight < 100;
     setShowScrollBottom(!isNearBottom);
+    // Fase 8: perto do topo → carrega a página anterior automaticamente.
+    if (scrollTop < 120) void handleLoadOlder();
   };
 
   useEffect(() => {
+    // Fase 8: compensação do prepend (carregar mais antigas) — mantém o
+    // visual no mesmo lugar e NÃO rola para o fim.
+    if (pendingPrependRef.current != null) {
+      const el = scrollContainerRef.current;
+      const prevHeight = pendingPrependRef.current;
+      pendingPrependRef.current = null;
+      if (el) el.scrollTop = el.scrollHeight - prevHeight;
+      return;
+    }
+
     const lastMessage = messages[messages.length - 1];
     const isMyMessage = lastMessage?.sender === currentUser?.username;
 
@@ -2888,6 +2943,7 @@ const ChatWindow = ({
 
       {/* Messages Area */}
       <div
+        ref={scrollContainerRef}
         className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar relative transition-colors duration-300"
         onScroll={handleScroll}
         style={{
@@ -2898,6 +2954,23 @@ const ChatWindow = ({
           backgroundSize: "400px",
         }}
       >
+        {/* Fase 8: página anterior do histórico — some quando tudo carregado. */}
+        {hasMore && (
+          <div className="flex justify-center py-1">
+            {isLoadingOlder ? (
+              <span className="text-xs text-gray-400 dark:text-gray-500">
+                Carregando mensagens antigas…
+              </span>
+            ) : (
+              <button
+                onClick={() => void handleLoadOlder()}
+                className="text-xs text-emerald-600 dark:text-emerald-400 hover:underline"
+              >
+                Carregar mensagens anteriores
+              </button>
+            )}
+          </div>
+        )}
         <AnimatePresence initial={false}>
           {filteredMessages.map((msg, index) => {
             const isFirstMessage = index === 0;
@@ -6147,6 +6220,10 @@ export default function App() {
   // drenada no próximo onopen, na ordem original.
   const outboxRef = useRef(new Outbox());
   const [queuedCount, setQueuedCount] = useState(0);
+  // Fase 8: paginação do histórico — true se há mensagens mais antigas acima
+  // da página carregada; loadingOlderRef evita disparos duplos no scroll.
+  const [hasMore, setHasMore] = useState(false);
+  const loadingOlderRef = useRef(false);
   // Efémeras vencidas somem da UI sem esperar o sweep do servidor (5 min).
   useEffect(() => {
     const dropExpired = () =>
@@ -7083,21 +7160,78 @@ export default function App() {
     };
   }, [currentUser]); // Connect when user logs in
 
+  /** Fase 8: carrega a página anterior (mais antigas) e prependa na lista.
+   *  Retorna se alguma mensagem entrou (o ChatWindow usa para o scroll). */
+  const loadOlderMessages = async (): Promise<boolean> => {
+    if (!activeChatId || loadingOlderRef.current) return false;
+    const oldestId = messages[0]?.id;
+    if (!oldestId || !hasMore) return false;
+    loadingOlderRef.current = true;
+    try {
+      const res = await apiFetch(`/api/messages/${activeChatId}?before=${oldestId}&limit=50`);
+      const data = await res.json();
+      const older = Array.isArray(data?.messages) ? data.messages : [];
+      setHasMore(!!data?.hasMore);
+      // `changed` é calculado fora do updater: ele pode rodar adiado e o
+      // ChatWindow precisa do retorno para decidir se compensa o scroll.
+      const known = new Set(messages.map((m: any) => m.id));
+      const extras = older.filter((m: any) => !known.has(m.id));
+      setMessages((prev) => {
+        const ids = new Set(older.map((m: any) => m.id));
+        return [...older, ...prev.filter((m: any) => !ids.has(m.id))];
+      });
+      return extras.length > 0;
+    } catch {
+      // Falha de rede: o próximo scroll tenta de novo.
+      return false;
+    } finally {
+      loadingOlderRef.current = false;
+    }
+  };
+
+  /**
+   * Fase 8: busca server-side (FTS5). O que achar entra no estado `messages`
+   * (ordenado por id) e o filtro local de highlight passa a enxergar — sem
+   * precisar de UI nova de resultados.
+   */
+  const searchMessagesServer = async (q: string) => {
+    const query = q.trim();
+    if (!activeChatId || query.length < 2) return;
+    try {
+      const res = await apiFetch(
+        `/api/messages/${activeChatId}/search?q=${encodeURIComponent(query)}&limit=50`,
+      );
+      const data = await res.json();
+      const found = Array.isArray(data?.messages) ? data.messages : [];
+      if (found.length === 0) return;
+      setMessages((prev) => {
+        const have = new Set(prev.map((m: any) => m.id));
+        const extras = found.filter((m: any) => !have.has(m.id));
+        if (extras.length === 0) return prev;
+        return [...prev, ...extras].sort((a: any, b: any) => a.id - b.id);
+      });
+    } catch {
+      // Busca falhou: mantém o filtro local com o que já está carregado.
+    }
+  };
+
   useEffect(() => {
     if (activeChatId && currentUser) {
       // Cancela o fetch anterior ao trocar de conversa: sem isso a resposta
       // antiga pode chegar depois e misturar mensagens de outro chat.
       const controller = new AbortController();
       setMessages([]);
+      setHasMore(false);
 
-      apiFetch(`/api/messages/${activeChatId}`, { signal: controller.signal })
+      apiFetch(`/api/messages/${activeChatId}?limit=50`, { signal: controller.signal })
         .then((res) => res.json())
         .then((data) => {
           if (controller.signal.aborted) return;
+          setHasMore(!!data?.hasMore);
           // Merge em vez de replace: uma broadcast que chegue durante o fetch
           // (reconexão com fila) não pode ser descartada pela resposta velha.
           setMessages((prev) => {
-            const list = Array.isArray(data) ? data : [];
+            const list = Array.isArray(data?.messages) ? data.messages : [];
             const ids = new Set(list.map((m: any) => m.id));
             const extras = prev.filter((m: any) => !ids.has(m.id));
             return extras.length ? [...list, ...extras] : list;
@@ -8064,6 +8198,9 @@ export default function App() {
               onOpenGroupInfo={() => setIsGroupInfoOpen(true)}
               isMuted={notifPrefs.mutedChats.includes(activeChatId || "")}
               onToggleMute={() => activeChatId && toggleMuteChat(activeChatId)}
+              hasMore={hasMore}
+              onLoadOlder={loadOlderMessages}
+              onSearchServer={searchMessagesServer}
             />
           </div>
         </div>

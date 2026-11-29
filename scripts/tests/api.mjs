@@ -337,8 +337,10 @@ const main = async () => {
 
   const listMsgs = await req(`/api/messages/${msgGroupId}`, { token: tokens[admin] });
   check(
-    "GET /api/messages => array",
-    listMsgs.status === 200 && Array.isArray(listMsgs.data),
+    "GET /api/messages => {messages, hasMore}",
+    listMsgs.status === 200 &&
+      Array.isArray(listMsgs.data?.messages) &&
+      typeof listMsgs.data?.hasMore === "boolean",
     String(listMsgs.status),
   );
 
@@ -518,7 +520,7 @@ const main = async () => {
   const bcMsgs = await req(`/api/messages/${f3Id}`, { token: tokens[member] });
   check(
     "F3: broadcast entregue nas mensagens",
-    (bcMsgs.data || []).some((m) => m.content === "olá broadcast"),
+    (bcMsgs.data?.messages || []).some((m) => m.content === "olá broadcast"),
     String(bcMsgs.status),
   );
 
@@ -692,7 +694,7 @@ const main = async () => {
   const f6AiMsgs = await req("/api/messages/gemini", { token: tokens[member] });
   check(
     "F6: GET /api/messages/gemini => 200 (é participante)",
-    f6AiMsgs.status === 200 && Array.isArray(f6AiMsgs.data),
+    f6AiMsgs.status === 200 && Array.isArray(f6AiMsgs.data?.messages),
     String(f6AiMsgs.status),
   );
 
@@ -802,13 +804,13 @@ const main = async () => {
     const f6AliveId = Number(f6Alive.lastInsertRowid);
 
     const f6Hist = await req("/api/messages/gemini", { token: tokens[member] });
-    const f6Contents = (f6Hist.data || []).map((m) => m.content);
+    const f6Contents = (f6Hist.data?.messages || []).map((m) => m.content);
     check(
       "F6: efêmera vencida fora do histórico",
       !f6Contents.includes("efemera-que-ja-venceu"),
       JSON.stringify(f6Contents.slice(-4)),
     );
-    const f6AliveMsg = (f6Hist.data || []).find((m) => m.id === f6AliveId);
+    const f6AliveMsg = (f6Hist.data?.messages || []).find((m) => m.id === f6AliveId);
     check(
       "F6: efêmera viva aparece com expiresAt",
       !!f6AliveMsg && typeof f6AliveMsg.expiresAt === "string",
@@ -821,6 +823,117 @@ const main = async () => {
     f6db.close();
   } catch (err) {
     check("F6: teste de efêmeras", false, err.message);
+  }
+
+  // F8. Paginação + busca server-side (FTS5). Grupo próprio e auto-limpado.
+  try {
+    const { default: Database } = await import("better-sqlite3");
+    const f8Group = await req("/api/groups", {
+      method: "POST",
+      token: tokens[admin],
+      body: { name: `F8 Pagina ${suffix}`, members: [member] },
+    });
+    const f8Id = f8Group.data?.group?.id;
+    const f8db = new Database("chat.db");
+    const f8Ins = f8db.prepare(
+      "INSERT INTO messages (chat_id, sender, content, timestamp, type) VALUES (?, ?, ?, ?, 'text')",
+    );
+    const f8Ids = [];
+    for (let i = 1; i <= 5; i++) {
+      const r = f8Ins.run(f8Id, admin, `f8-pag-${i}`, new Date().toISOString());
+      f8Ids.push(Number(r.lastInsertRowid));
+    }
+    const f8Token = `f8busca-${suffix}`;
+    const f8SearchRow = f8Ins.run(
+      f8Id,
+      admin,
+      `mensagem com ${f8Token} unica para encontrar`,
+      new Date().toISOString(),
+    );
+    const f8SearchId = Number(f8SearchRow.lastInsertRowid);
+    f8Ids.push(f8SearchId);
+    f8db.close();
+
+    // página inicial: as duas mais recentes (ordem ASC cronológica) + hasMore
+    const f8Page1 = await req(`/api/messages/${f8Id}?limit=2`, { token: tokens[admin] });
+    check(
+      "F8: limit=2 devolve as 2 mais recentes com hasMore",
+      f8Page1.status === 200 &&
+        f8Page1.data.messages.length === 2 &&
+        f8Page1.data.hasMore === true &&
+        f8Page1.data.messages[1].id === f8SearchId &&
+        f8Page1.data.messages[0].content === "f8-pag-5",
+      JSON.stringify({
+        status: f8Page1.status,
+        len: f8Page1.data.messages?.length,
+        hasMore: f8Page1.data.hasMore,
+        first: f8Page1.data.messages?.[0]?.content,
+        second: f8Page1.data.messages?.[1]?.content,
+      }),
+    );
+
+    // before=<id> anda para trás sem repetir (volta em ASC, idades menores)
+    const f8BeforeId = f8Page1.data.messages[0].id;
+    const f8Page2 = await req(`/api/messages/${f8Id}?limit=3&before=${f8BeforeId}`, {
+      token: tokens[admin],
+    });
+    check(
+      "F8: before pagina para mensagens mais antigas",
+      f8Page2.status === 200 &&
+        f8Page2.data.messages.length === 3 &&
+        f8Page2.data.messages.every((m) => m.id < f8BeforeId) &&
+        f8Page2.data.messages.map((m) => m.content).join(",") === "f8-pag-2,f8-pag-3,f8-pag-4" &&
+        f8Page2.data.hasMore === true,
+      JSON.stringify({
+        status: f8Page2.status,
+        contents: f8Page2.data.messages?.map((m) => m.content),
+        hasMore: f8Page2.data.hasMore,
+      }),
+    );
+
+    // busca: encontra o token único
+    const f8S = await req(`/api/messages/${f8Id}/search?q=${encodeURIComponent(f8Token)}`, {
+      token: tokens[admin],
+    });
+    check(
+      "F8: busca FTS encontra a mensagem",
+      f8S.status === 200 &&
+        f8S.data.messages.length === 1 &&
+        f8S.data.messages[0].id === f8SearchId,
+      JSON.stringify({ status: f8S.status, ids: f8S.data.messages?.map((m) => m.id) }),
+    );
+
+    // busca sem resultado devolve lista vazia (não erro)
+    const f8Miss = await req(
+      `/api/messages/${f8Id}/search?q=${encodeURIComponent(`zzznaoexiste${suffix}`)}`,
+      { token: tokens[admin] },
+    );
+    check(
+      "F8: busca sem resultado => lista vazia",
+      f8Miss.status === 200 &&
+        Array.isArray(f8Miss.data.messages) &&
+        f8Miss.data.messages.length === 0,
+      JSON.stringify({ status: f8Miss.status, len: f8Miss.data.messages?.length }),
+    );
+
+    // quem não participa não busca
+    const f8403 = await req(`/api/messages/${f8Id}/search?q=${encodeURIComponent(f8Token)}`, {
+      token: tokens[guest],
+    });
+    check("F8: busca sem participação => 403", f8403.status === 403, String(f8403.status));
+
+    // limpa as linhas e o grupo (últimos members saem → grupo deletado)
+    const f8db2 = new Database("chat.db");
+    const in8 = f8Ids.map(() => "?").join(",");
+    f8db2.prepare(`DELETE FROM poll_votes WHERE message_id IN (${in8})`).run(...f8Ids);
+    f8db2.prepare(`DELETE FROM reactions WHERE message_id IN (${in8})`).run(...f8Ids);
+    f8db2.prepare(`DELETE FROM message_reads WHERE message_id IN (${in8})`).run(...f8Ids);
+    f8db2.prepare(`DELETE FROM messages WHERE id IN (${in8})`).run(...f8Ids);
+    f8db2.close();
+    await req(`/api/groups/${f8Id}/leave`, { method: "POST", token: tokens[member] });
+    await req(`/api/groups/${f8Id}/leave`, { method: "POST", token: tokens[admin] });
+  } catch (err) {
+    check("F8: paginação e busca", false, err.message);
   }
 
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);

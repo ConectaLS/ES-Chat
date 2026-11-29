@@ -291,6 +291,37 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_chat_members_chat ON chat_members(chat_id);
 `);
 
+// Fase 8 — busca server-side: FTS5 com content apontando para a própria
+// tabela `messages` (content_rowid = id). Os triggers mantêm o índice em
+// sincronia com insert/update/delete sem duplicar o conteúdo no banco.
+db.exec(`
+  CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    content,
+    content='messages',
+    content_rowid='id'
+  );
+  CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+  END;
+  CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
+  END;
+  CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
+    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+  END;
+`);
+// Primeira execução (ou dessincronismo): reconstrói o índice uma vez.
+try {
+  const msgCount = (db.prepare("SELECT COUNT(*) c FROM messages").get() as any).c as number;
+  const ftsCount = (db.prepare("SELECT COUNT(*) c FROM messages_fts").get() as any).c as number;
+  if (msgCount !== ftsCount) {
+    db.prepare("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')").run();
+  }
+} catch (err) {
+  console.error("FTS rebuild falhou:", err);
+}
+
 // Groups created before roles existed have no admin. Promote the oldest member
 // (lowest rowid) so every group always has someone able to manage it.
 try {
@@ -2077,42 +2108,9 @@ async function startServer() {
     res.json({ success: true, sent: sent.length, chats: sent });
   });
 
-  app.get("/api/messages/:chatId", (req, res) => {
-    const username = getAuthUser(req).username;
-    const chatId = req.params.chatId;
-
-    if (!isChatParticipant(chatId, username)) {
-      return res.status(403).json({ error: "Acesso negado a esta conversa" });
-    }
-
-    const messages = db
-      .prepare(
-        `
-        SELECT
-          m.id, m.sender, m.content,
-          strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) as timestamp,
-          m.chat_id as chatId, m.type, m.media_url as mediaUrl, m.thumbnail_url as thumbnailUrl,
-          m.status,
-          strftime('%Y-%m-%dT%H:%M:%SZ', m.read_timestamp) as readTimestamp,
-          m.is_deleted as isDeleted,
-          m.pinned,
-          strftime('%Y-%m-%dT%H:%M:%SZ', m.edited_at) as editedAt,
-          m.forwarded_from as forwardedFrom,
-          m.expires_at as expiresAt,
-          r.id as replyToId, r.sender as replyToSender, r.content as replyToContent, r.type as replyToType,
-          r.thumbnail_url as replyToThumbnail
-        FROM messages m
-        LEFT JOIN messages r ON m.reply_to_id = r.id
-        LEFT JOIN chat_clears cc ON cc.chat_id = m.chat_id AND cc.username = ?
-        WHERE m.chat_id = ?
-          AND (cc.cleared_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) > cc.cleared_at)
-          AND (m.expires_at IS NULL OR m.expires_at > ?)
-        ORDER BY datetime(m.timestamp) ASC, m.id ASC
-      `,
-      )
-      .all(username, chatId, nowIso()) as any[];
-
-    const mappedMessages: any[] = messages.map((m) => ({
+  /** Linhas cruas do SELECT de mensagens → payload do client (com reações e enquetes). */
+  const mapMessageRows = (raw: any[], username: string) => {
+    const mappedMessages: any[] = raw.map((m) => ({
       id: m.id,
       sender: m.sender,
       content: m.content,
@@ -2160,7 +2158,7 @@ async function startServer() {
       const pollIds = mappedMessages.filter((m) => m.type === "poll").map((m) => m.id);
       if (pollIds.length > 0) {
         const pollPh = pollIds.map(() => "?").join(",");
-        const rows = db
+        const voteRows = db
           .prepare(
             `SELECT message_id, choice, COUNT(*) as count FROM poll_votes
              WHERE message_id IN (${pollPh}) GROUP BY message_id, choice`,
@@ -2173,7 +2171,7 @@ async function startServer() {
           )
           .all(username, ...pollIds) as any[];
         const votesMap = new Map<number, { choice: number; count: number }[]>();
-        rows.forEach((r) => {
+        voteRows.forEach((r) => {
           if (!votesMap.has(r.message_id)) votesMap.set(r.message_id, []);
           votesMap.get(r.message_id)!.push({ choice: r.choice, count: r.count });
         });
@@ -2189,8 +2187,111 @@ async function startServer() {
         m.reactions = [];
       });
     }
+    return mappedMessages;
+  };
 
-    res.json(mappedMessages);
+  app.get("/api/messages/:chatId", (req, res) => {
+    const username = getAuthUser(req).username;
+    const chatId = req.params.chatId;
+
+    if (!isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a esta conversa" });
+    }
+
+    // Fase 8: paginação — última página por padrão; `?before=<id>` traz as
+    // anteriores (mais antigas) e `hasMore` diz se há mais acima.
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+    const before = Number(req.query.before) || 0;
+
+    const rows = db
+      .prepare(
+        `
+        SELECT
+          m.id, m.sender, m.content,
+          strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) as timestamp,
+          m.chat_id as chatId, m.type, m.media_url as mediaUrl, m.thumbnail_url as thumbnailUrl,
+          m.status,
+          strftime('%Y-%m-%dT%H:%M:%SZ', m.read_timestamp) as readTimestamp,
+          m.is_deleted as isDeleted,
+          m.pinned,
+          strftime('%Y-%m-%dT%H:%M:%SZ', m.edited_at) as editedAt,
+          m.forwarded_from as forwardedFrom,
+          m.expires_at as expiresAt,
+          r.id as replyToId, r.sender as replyToSender, r.content as replyToContent, r.type as replyToType,
+          r.thumbnail_url as replyToThumbnail
+        FROM messages m
+        LEFT JOIN messages r ON m.reply_to_id = r.id
+        LEFT JOIN chat_clears cc ON cc.chat_id = m.chat_id AND cc.username = ?
+        WHERE m.chat_id = ?
+          AND (cc.cleared_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) > cc.cleared_at)
+          AND (m.expires_at IS NULL OR m.expires_at > ?)
+          AND (? = 0 OR m.id < ?)
+        ORDER BY m.id DESC
+        LIMIT ?
+      `,
+      )
+      .all(username, chatId, nowIso(), before, before, limit + 1) as any[];
+
+    const hasMore = rows.length > limit;
+    const messages = (hasMore ? rows.slice(0, limit) : rows).reverse();
+    const mappedMessages = mapMessageRows(messages, username);
+
+    res.json({ messages: mappedMessages, hasMore });
+  });
+
+  // Fase 8 — busca server-side (FTS5): termos viram frases literais para o
+  // MATCH não interpretar caracteres especiais; mesmos filtros do histórico.
+  app.get("/api/messages/:chatId/search", (req, res) => {
+    const username = getAuthUser(req).username;
+    const chatId = req.params.chatId;
+    if (!isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a esta conversa" });
+    }
+    const q = String(req.query.q || "").trim();
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+    if (!q) return res.json({ messages: [] });
+
+    const ftsQuery = q
+      .split(/\s+/)
+      .map((t) => `"${t.replace(/"/g, '""')}"`)
+      .join(" ");
+
+    let rows: any[];
+    try {
+      rows = db
+        .prepare(
+          `
+          SELECT
+            m.id, m.sender, m.content,
+            strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) as timestamp,
+            m.chat_id as chatId, m.type, m.media_url as mediaUrl, m.thumbnail_url as thumbnailUrl,
+            m.status,
+            strftime('%Y-%m-%dT%H:%M:%SZ', m.read_timestamp) as readTimestamp,
+            m.is_deleted as isDeleted,
+            m.pinned,
+            strftime('%Y-%m-%dT%H:%M:%SZ', m.edited_at) as editedAt,
+            m.forwarded_from as forwardedFrom,
+            m.expires_at as expiresAt,
+            r.id as replyToId, r.sender as replyToSender, r.content as replyToContent, r.type as replyToType,
+            r.thumbnail_url as replyToThumbnail
+          FROM messages_fts
+          JOIN messages m ON m.id = messages_fts.rowid
+          LEFT JOIN messages r ON m.reply_to_id = r.id
+          LEFT JOIN chat_clears cc ON cc.chat_id = m.chat_id AND cc.username = ?
+          WHERE messages_fts MATCH ?
+            AND m.chat_id = ?
+            AND (cc.cleared_at IS NULL OR strftime('%Y-%m-%dT%H:%M:%SZ', m.timestamp) > cc.cleared_at)
+            AND (m.expires_at IS NULL OR m.expires_at > ?)
+          ORDER BY m.id DESC
+          LIMIT ?
+        `,
+        )
+        .all(username, ftsQuery, chatId, nowIso(), limit) as any[];
+    } catch {
+      // Sintaxe inválida do MATCH: vazio em vez de 500.
+      return res.json({ messages: [] });
+    }
+    res.json({ messages: mapMessageRows(rows.reverse(), username) });
   });
 
   /* --------------------------------- Admin -------------------------------- */
