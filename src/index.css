@@ -16,6 +16,16 @@
     background-color: #111827;
     color: #f3f4f6;
   }
+
+  /* Fase 10: press-feedback — escala sutil ao segurar qualquer botão
+     habilitado. Em @layer base para não sobrescrever as transições
+     utilities (transition-colors etc.) dos componentes. */
+  button:not(:disabled) {
+    transition: transform 120ms ease;
+  }
+  button:not(:disabled):active {
+    transform: scale(0.96);
+  }
 }
 
 /* Saída do react-markdown dentro das bolhas de mensagem. */

@@ -55,7 +55,7 @@ import {
   ArrowUpRight,
   Timer,
 } from "lucide-react";
-import { motion, AnimatePresence } from "motion/react";
+import { motion, AnimatePresence, MotionConfig } from "motion/react";
 import { Message, Chat, GroupMember } from "./types";
 import {
   loadPrefs as loadNotificationPrefs,
@@ -1607,6 +1607,20 @@ const ChatWindow = ({
     return messages.filter((m) => m.content?.toLowerCase().includes(searchQuery.toLowerCase()));
   }, [messages, searchQuery]);
 
+  // Fase 10: anima só mensagens NOVAS (chegadas por broadcast). Ids antigos
+  // vindos do prepend da paginação montam sem animação e não "piscam" no topo.
+  const highestMsgIdRef = useRef(0);
+  useEffect(() => {
+    let max = highestMsgIdRef.current;
+    for (const m of messages) if (m.id > max) max = m.id;
+    highestMsgIdRef.current = max;
+  }, [messages]);
+  // Ao trocar de conversa, o fade de entrada volta (é uma "abertura", não um
+  // prepend).
+  useEffect(() => {
+    highestMsgIdRef.current = 0;
+  }, [chat?.id]);
+
   // Fase 8: paginação do histórico — a altura antes do prepend fica guardada
   // para o effect de mensagens compensar o scrollTop (sem pular para o fim).
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -3007,7 +3021,11 @@ const ChatWindow = ({
               <motion.div
                 key={msg.id}
                 layout
-                initial={{ opacity: 0, y: 10, scale: 0.95 }}
+                initial={
+                  // Fase 10: sem animação para mensagens antigas (prepend da
+                  // paginação); novas mantêm o fade/slide de entrada.
+                  msg.id > highestMsgIdRef.current ? { opacity: 0, y: 10, scale: 0.95 } : false
+                }
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{
                   opacity: 0,
@@ -8322,626 +8340,647 @@ export default function App() {
   return (
     // h-dvh: no iOS/Safari 100vh inclui a barra do navegador e esconde o
     // composer; o valor inline cai para h-screen em navegadores sem suporte.
-    <div
-      className="h-screen w-full flex overflow-hidden bg-[#dadbd3] dark:bg-gray-950"
-      style={{ height: "100dvh" }}
-    >
-      <div className="hidden md:block absolute top-0 left-0 w-full h-32 bg-[#00a884] z-0"></div>
+    // MotionConfig: respeita a preferência do SO por menos animações.
+    <MotionConfig reducedMotion="user">
+      <div
+        className="h-screen w-full flex overflow-hidden bg-[#dadbd3] dark:bg-gray-950"
+        style={{ height: "100dvh" }}
+      >
+        <div className="hidden md:block absolute top-0 left-0 w-full h-32 bg-[#00a884] z-0"></div>
 
-      <div className="relative z-10 w-full h-full md:p-4 flex">
-        <div className="w-full h-full bg-white shadow-2xl flex rounded-none md:rounded-sm overflow-hidden relative">
-          {!isConnected && (
-            <div className="absolute top-0 left-0 w-full bg-red-500 text-white text-xs text-center py-1 z-50 flex items-center justify-center gap-2">
-              <AlertCircle size={12} />
-              <span>
-                Conexão perdida. Tentando reconectar...
-                {queuedCount > 0 && ` (${queuedCount} na fila)`}
-              </span>
-            </div>
-          )}
-          <div
-            className={cn(
-              "w-full md:w-[30%] lg:w-[25%] shrink-0 h-full transition-all duration-300",
-              !isSidebarOpen && "hidden md:block",
-            )}
-          >
-            <ChatList
-              chats={chats}
-              activeChatId={activeChatId}
-              onChatSelect={(id) => {
-                setActiveChatId(id);
-                setIsSidebarOpen(false);
-              }}
-              typingStatus={typingStatus}
-              onStatusClick={setActiveStatuses}
-              currentUser={currentUser}
-              onLogout={handleLogout}
-              onCreateGroup={() => setIsCreateGroupOpen(true)}
-              statuses={statuses}
-              onStatusUpload={handleStatusUpload}
-              onProfileClick={() => setIsProfileOpen(true)}
-              onNewChatClick={() => setIsContactListOpen(true)}
-              notificationsEnabled={notifPrefs.enabled}
-              onToggleNotifications={toggleNotifications}
-              mutedChats={notifPrefs.mutedChats}
-              onAdminClick={() => setIsAdminPanelOpen(true)}
-              onBroadcastClick={() => setIsBroadcastOpen(true)}
-              onCallsClick={() => setIsCallsOpen(true)}
-              onTextStatus={handleTextStatus}
-            />
-          </div>
-
-          <div
-            className={cn(
-              "flex-1 h-full transition-all duration-300",
-              isSidebarOpen && "hidden md:flex",
-            )}
-          >
-            <ChatWindow
-              chat={activeChat}
-              messages={messages}
-              onSendMessage={sendMessage}
-              onBack={() => setIsSidebarOpen(true)}
-              isGeminiChat={activeChatId === "gemini"}
-              isTyping={typingStatus[activeChatId || ""] || false}
-              currentUser={currentUser}
-              onDeleteMessage={handleDeleteMessage}
-              onEditMessage={handleEditMessage}
-              onPinMessage={handlePinMessage}
-              onTyping={handleTyping}
-              onReaction={handleReaction}
-              onPollVote={handlePollVote}
-              chats={chats}
-              onForwardMessage={handleForwardMessage}
-              onClearChat={handleClearChat}
-              onDeleteChat={handleDeleteChat}
-              onStartVideoCall={() => startCall("video")}
-              onStartVoiceCall={() => startCall("voice")}
-              onStartGroupCall={() => void startGroupCall()}
-              onOpenGroupInfo={() => setIsGroupInfoOpen(true)}
-              isMuted={notifPrefs.mutedChats.includes(activeChatId || "")}
-              onToggleMute={() => activeChatId && toggleMuteChat(activeChatId)}
-              hasMore={hasMore}
-              onLoadOlder={loadOlderMessages}
-              onSearchServer={searchMessagesServer}
-            />
-          </div>
-        </div>
-      </div>
-
-      {(callInfo.incoming || callInfo.active || callInfo.offer || callInfo.outgoing) && (
-        <div className="fixed inset-0 z-[100] bg-gray-900/95 flex flex-col items-center justify-center text-white">
-          <div className="absolute top-0 left-0 w-full p-4 flex items-center justify-between bg-black/30 backdrop-blur-sm">
-            <div className="flex items-center gap-3">
-              <button onClick={() => endCall(true)} title="Fechar">
-                <X size={22} />
-              </button>
-              <span className="text-sm opacity-80">
-                {callStatus === "Idle" ? "" : callStatus}
-                {quality.label !== "—" && (
-                  <>
-                    {" "}
-                    · {quality.label}
-                    {quality.rtt !== undefined ? ` · ${quality.rtt}ms` : ""}
-                    {quality.bitrateKbps !== undefined ? ` · ${quality.bitrateKbps}kbps` : ""}
-                  </>
-                )}
-              </span>
-            </div>
-            <div className="flex items-center gap-3">
-              <button
-                disabled={callDevices.micMissing}
-                onClick={() => {
-                  const next = !isMicOn;
-                  setIsMicOn(next);
-                  if (localStreamRef.current) {
-                    localStreamRef.current.getAudioTracks().forEach((t) => (t.enabled = next));
-                  }
-                  broadcastMediaState(next, isCamOn);
-                }}
-                className={
-                  "p-2 rounded-full " +
-                  (callDevices.micMissing
-                    ? "bg-white/5 opacity-50 cursor-not-allowed"
-                    : isMicOn
-                      ? "bg-white/10"
-                      : "bg-red-600/70")
-                }
-                title={
-                  callDevices.micMissing
-                    ? "Microfone indisponível neste dispositivo"
-                    : isMicOn
-                      ? "Desligar microfone"
-                      : "Ligar microfone"
-                }
-              >
-                {isMicOn ? <Mic size={18} /> : <MicOff size={18} />}
-              </button>
-              <button
-                disabled={callDevices.camMissing}
-                onClick={() => {
-                  const next = !isCamOn;
-                  setIsCamOn(next);
-                  if (localStreamRef.current) {
-                    localStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = next));
-                  }
-                  broadcastMediaState(isMicOn, next);
-                }}
-                className={
-                  "p-2 rounded-full " +
-                  (callDevices.camMissing
-                    ? "bg-white/5 opacity-50 cursor-not-allowed"
-                    : isCamOn
-                      ? "bg-white/10"
-                      : "bg-red-600/70")
-                }
-                title={
-                  callDevices.camMissing
-                    ? "Câmera indisponível neste dispositivo"
-                    : isCamOn
-                      ? "Desligar câmera"
-                      : "Ligar câmera"
-                }
-              >
-                <Camera size={18} />
-              </button>
-              <button
-                onClick={async () => {
-                  try {
-                    const devices = await navigator.mediaDevices.enumerateDevices();
-                    setAudioInputs(devices.filter((d) => d.kind === "audioinput"));
-                    setVideoInputs(devices.filter((d) => d.kind === "videoinput"));
-                    setShowDevicePanel(true);
-                  } catch (err) {
-                    console.error("Falha ao listar dispositivos de áudio/vídeo:", err);
-                  }
-                }}
-                className="p-2 rounded-full bg-white/10"
-                title="Trocar dispositivo"
-              >
-                <RefreshCw size={18} />
-              </button>
-              {callInfo.active && callInfo.kind !== "voice" && (
-                <button
-                  onClick={() => void toggleScreenShare()}
-                  className={
-                    "p-2 rounded-full " + (isScreenSharing ? "bg-emerald-600" : "bg-white/10")
-                  }
-                  title={isScreenSharing ? "Parar compartilhamento de tela" : "Compartilhar tela"}
+        <div className="relative z-10 w-full h-full md:p-4 flex">
+          <div className="w-full h-full bg-white shadow-2xl flex rounded-none md:rounded-sm overflow-hidden relative">
+            <AnimatePresence>
+              {!isConnected && (
+                <motion.div
+                  initial={{ y: -40, opacity: 0 }}
+                  animate={{ y: 0, opacity: 1 }}
+                  exit={{ y: -40, opacity: 0 }}
+                  transition={{ type: "spring", stiffness: 400, damping: 32 }}
+                  className="absolute top-0 left-0 w-full bg-red-500 text-white text-xs text-center py-1 z-50 flex items-center justify-center gap-2"
                 >
-                  <Monitor size={18} />
-                </button>
+                  <AlertCircle size={12} />
+                  <span>
+                    Conexão perdida. Tentando reconectar...
+                    {queuedCount > 0 && ` (${queuedCount} na fila)`}
+                  </span>
+                </motion.div>
               )}
+            </AnimatePresence>
+            <div
+              className={cn(
+                "w-full md:w-[30%] lg:w-[25%] shrink-0 h-full transition-all duration-300",
+                !isSidebarOpen && "hidden md:block",
+              )}
+            >
+              <ChatList
+                chats={chats}
+                activeChatId={activeChatId}
+                onChatSelect={(id) => {
+                  setActiveChatId(id);
+                  setIsSidebarOpen(false);
+                }}
+                typingStatus={typingStatus}
+                onStatusClick={setActiveStatuses}
+                currentUser={currentUser}
+                onLogout={handleLogout}
+                onCreateGroup={() => setIsCreateGroupOpen(true)}
+                statuses={statuses}
+                onStatusUpload={handleStatusUpload}
+                onProfileClick={() => setIsProfileOpen(true)}
+                onNewChatClick={() => setIsContactListOpen(true)}
+                notificationsEnabled={notifPrefs.enabled}
+                onToggleNotifications={toggleNotifications}
+                mutedChats={notifPrefs.mutedChats}
+                onAdminClick={() => setIsAdminPanelOpen(true)}
+                onBroadcastClick={() => setIsBroadcastOpen(true)}
+                onCallsClick={() => setIsCallsOpen(true)}
+                onTextStatus={handleTextStatus}
+              />
+            </div>
+
+            <div
+              className={cn(
+                "flex-1 h-full transition-all duration-300",
+                isSidebarOpen && "hidden md:flex",
+              )}
+            >
+              <ChatWindow
+                chat={activeChat}
+                messages={messages}
+                onSendMessage={sendMessage}
+                onBack={() => setIsSidebarOpen(true)}
+                isGeminiChat={activeChatId === "gemini"}
+                isTyping={typingStatus[activeChatId || ""] || false}
+                currentUser={currentUser}
+                onDeleteMessage={handleDeleteMessage}
+                onEditMessage={handleEditMessage}
+                onPinMessage={handlePinMessage}
+                onTyping={handleTyping}
+                onReaction={handleReaction}
+                onPollVote={handlePollVote}
+                chats={chats}
+                onForwardMessage={handleForwardMessage}
+                onClearChat={handleClearChat}
+                onDeleteChat={handleDeleteChat}
+                onStartVideoCall={() => startCall("video")}
+                onStartVoiceCall={() => startCall("voice")}
+                onStartGroupCall={() => void startGroupCall()}
+                onOpenGroupInfo={() => setIsGroupInfoOpen(true)}
+                isMuted={notifPrefs.mutedChats.includes(activeChatId || "")}
+                onToggleMute={() => activeChatId && toggleMuteChat(activeChatId)}
+                hasMore={hasMore}
+                onLoadOlder={loadOlderMessages}
+                onSearchServer={searchMessagesServer}
+              />
             </div>
           </div>
-          {mediaWarning && (
-            <div className="mb-4 max-w-lg rounded-lg border border-amber-400/40 bg-amber-500/15 px-4 py-3 text-center text-sm text-amber-200">
-              ⚠️ {mediaWarning}
-            </div>
-          )}
-          {callInfo.active ? (
-            callInfo.participants && callInfo.participants.length > 1 ? (
-              /* Grupo: malha completa — um tile por participante. */
-              <div className="w-full h-full p-4 flex items-center justify-center overflow-y-auto">
-                <div
-                  className="grid gap-3 w-full max-w-5xl content-center"
-                  style={{ gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))" }}
-                >
-                  {callInfo.participants.map((p) => {
-                    const isMe = p === currentUser?.username;
-                    const stream = isMe
-                      ? isScreenSharing
-                        ? screenStreamRef.current
-                        : localStreamRef.current
-                      : remoteStreams[p];
-                    const ms = isMe
-                      ? { micOn: isMicOn, camOn: isCamOn }
-                      : remoteMediaStates[p] || { micOn: true, camOn: true };
-                    const camOk = !!stream && ms.camOn;
-                    return (
-                      <div
-                        key={p}
-                        className="relative aspect-video bg-gray-800 rounded-xl overflow-hidden border border-white/10"
-                      >
-                        <video
-                          autoPlay
-                          playsInline
-                          muted={isMe}
-                          className={"w-full h-full object-cover " + (camOk ? "" : "invisible")}
-                          ref={(el) => {
-                            if (!el || !stream) return;
-                            if (el.srcObject !== stream) {
-                              // @ts-ignore
-                              el.srcObject = stream;
-                            }
-                          }}
-                        />
-                        {!camOk && (
-                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
-                            <div className="w-16 h-16 rounded-full bg-gray-700 flex items-center justify-center text-xl font-semibold text-gray-200">
-                              {p.charAt(0).toUpperCase()}
-                            </div>
-                          </div>
-                        )}
-                        <div className="absolute bottom-1 left-1 right-1 flex items-center justify-between gap-1">
-                          <span className="text-xs bg-black/50 px-2 py-0.5 rounded-full truncate">
-                            {isMe ? "Você" : p}
-                          </span>
-                          {!ms.micOn && (
-                            <span className="text-red-400 bg-black/50 p-1 rounded-full shrink-0">
-                              <MicOff size={12} />
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : callInfo.kind === "voice" ? (
-              /* Voz (DM): avatar + status, sem vídeo. */
-              <div className="flex flex-col items-center gap-6 px-4 text-center">
-                <div className="relative">
-                  <div className="w-32 h-32 rounded-full bg-gray-700 flex items-center justify-center">
-                    <User size={64} className="text-gray-300" />
-                  </div>
-                  {!remoteMediaState.micOn && (
-                    <span className="absolute bottom-1 right-1 bg-red-500 p-2 rounded-full border border-white/20">
-                      <MicOff size={16} />
-                    </span>
-                  )}
-                </div>
-                <h2 className="text-2xl font-semibold">
-                  {otherUserInDM || callInfo.to || callInfo.from}
-                </h2>
-                <p className="text-gray-400">
-                  {callStatus === "Chamando" ? "Chamando..." : "Conectado"}
-                </p>
-                <button
-                  onClick={() => endCall(true)}
-                  className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
-                  title="Encerrar"
-                >
-                  <Phone size={28} className="transform rotate-135" />
-                </button>
-              </div>
-            ) : (
-              <div className="relative w-full h-full flex items-center justify-center">
-                <video
-                  ref={remoteVideoRef}
-                  autoPlay
-                  playsInline
-                  className="w-full h-full object-cover opacity-90"
-                />
-                {!remoteMediaState.camOn && (
-                  <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-white">
-                    <div className="text-sm bg-white/10 px-4 py-2 rounded-full border border-white/20">
-                      Câmera do contato desligada
-                    </div>
-                  </div>
-                )}
-                {!remoteMediaState.micOn && (
-                  <div className="absolute top-4 right-4 bg-black/40 px-2 py-1 rounded-full border border-white/20 flex items-center gap-1">
-                    <MicOff size={14} /> <span className="text-xs">Mic desligado</span>
-                  </div>
-                )}
-                <div className="absolute top-4 left-4 w-40">
-                  <video
-                    ref={localVideoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className="w-40 h-28 object-cover rounded-lg border border-white/20 shadow-lg"
-                  />
-                </div>
-                <div className="absolute bottom-10 left-1/2 -translate-x-1/2">
-                  <button
-                    onClick={() => endCall(true)}
-                    className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
-                    title="Encerrar"
-                  >
-                    <Phone size={28} className="transform rotate-135" />
-                  </button>
-                </div>
-              </div>
-            )
-          ) : callInfo.incoming ? (
-            <div className="flex flex-col items-center gap-6">
-              <div className="w-32 h-32 rounded-full bg-gray-700 flex items-center justify-center relative">
-                <div className="absolute inset-0 rounded-full border-4 border-emerald-500 animate-ping opacity-20"></div>
-                <User size={64} className="text-gray-300" />
-              </div>
-              <h2 className="text-2xl font-semibold">{callInfo.from}</h2>
-              <p className="text-gray-400">
-                {callStatus === "Conectado"
-                  ? "Conectado"
-                  : callInfo.participants && callInfo.participants.length > 1
-                    ? "Chamada de grupo"
-                    : callInfo.kind === "voice"
-                      ? "Chamada de voz"
-                      : "Chamada de vídeo"}
-              </p>
-              <div className="flex gap-8">
-                <button
-                  onClick={acceptCall}
-                  className="bg-emerald-500 p-4 rounded-full hover:bg-emerald-600 transition-colors shadow-lg"
-                  title="Atender"
-                >
-                  {callInfo.kind === "voice" ? <Phone size={28} /> : <Video size={28} />}
-                </button>
-                <button
-                  onClick={() => endCall(true)}
-                  className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
-                  title="Recusar"
-                >
-                  <Phone size={28} className="transform rotate-135" />
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-col items-center gap-6">
-              <div className="w-32 h-32 rounded-full bg-gray-700 flex items-center justify-center relative">
-                <div className="absolute inset-0 rounded-full border-4 border-emerald-500 animate-ping opacity-20"></div>
-                <User size={64} className="text-gray-300" />
-              </div>
-              <h2 className="text-2xl font-semibold">
-                {activeChat?.type === "group" ? activeChat.name : otherUserInDM || callInfo.to}
-              </h2>
-              <p className="text-gray-400 animate-pulse">
-                {callStatus === "Conectado" ? "Conectado" : "Chamando..."}
-              </p>
-              <button
-                onClick={() => endCall(true)}
-                className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
-                title="Cancelar"
-              >
-                <Phone size={28} className="transform rotate-135" />
-              </button>
-            </div>
-          )}
         </div>
-      )}
 
-      {/* Device panel */}
-      <AnimatePresence>
-        {showDevicePanel && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[130] bg-black/50 flex items-center justify-center p-4"
-          >
-            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
-              <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
-                <h3 className="font-semibold text-gray-800">Selecionar dispositivos</h3>
-                <button
-                  onClick={() => setShowDevicePanel(false)}
-                  className="text-gray-500 hover:text-gray-700"
-                >
-                  <X size={20} />
-                </button>
-              </div>
-              <div className="p-4 space-y-4">
-                <div>
-                  <div className="text-sm font-semibold text-gray-700 mb-1.5">Microfone</div>
-                  <div className="space-y-2 max-h-40 overflow-y-auto">
-                    {audioInputs.map((d) => (
-                      <label key={d.deviceId} className="flex items-center gap-2 text-sm">
-                        <input
-                          type="radio"
-                          name="audio-in"
-                          checked={selectedAudioId === d.deviceId}
-                          onChange={() => setSelectedAudioId(d.deviceId)}
-                        />
-                        <span className="text-gray-700">{d.label || "Microfone"}</span>
-                      </label>
-                    ))}
-                  </div>
+        <AnimatePresence>
+          {(callInfo.incoming || callInfo.active || callInfo.offer || callInfo.outgoing) && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              className="fixed inset-0 z-[100] bg-gray-900/95 flex flex-col items-center justify-center text-white"
+            >
+              <div className="absolute top-0 left-0 w-full p-4 flex items-center justify-between bg-black/30 backdrop-blur-sm">
+                <div className="flex items-center gap-3">
+                  <button onClick={() => endCall(true)} title="Fechar">
+                    <X size={22} />
+                  </button>
+                  <span className="text-sm opacity-80">
+                    {callStatus === "Idle" ? "" : callStatus}
+                    {quality.label !== "—" && (
+                      <>
+                        {" "}
+                        · {quality.label}
+                        {quality.rtt !== undefined ? ` · ${quality.rtt}ms` : ""}
+                        {quality.bitrateKbps !== undefined ? ` · ${quality.bitrateKbps}kbps` : ""}
+                      </>
+                    )}
+                  </span>
                 </div>
-                <div>
-                  <div className="text-sm font-semibold text-gray-700 mb-1.5">Câmera</div>
-                  <div className="space-y-2 max-h-40 overflow-y-auto">
-                    {videoInputs.map((d) => (
-                      <label key={d.deviceId} className="flex items-center gap-2 text-sm">
-                        <input
-                          type="radio"
-                          name="video-in"
-                          checked={selectedVideoId === d.deviceId}
-                          onChange={() => setSelectedVideoId(d.deviceId)}
-                        />
-                        <span className="text-gray-700">{d.label || "Câmera"}</span>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-                <div className="pt-2 flex justify-end gap-2">
+                <div className="flex items-center gap-3">
                   <button
-                    onClick={() => setShowDevicePanel(false)}
-                    className="px-3 py-1.5 rounded-lg border text-sm"
+                    disabled={callDevices.micMissing}
+                    onClick={() => {
+                      const next = !isMicOn;
+                      setIsMicOn(next);
+                      if (localStreamRef.current) {
+                        localStreamRef.current.getAudioTracks().forEach((t) => (t.enabled = next));
+                      }
+                      broadcastMediaState(next, isCamOn);
+                    }}
+                    className={
+                      "p-2 rounded-full " +
+                      (callDevices.micMissing
+                        ? "bg-white/5 opacity-50 cursor-not-allowed"
+                        : isMicOn
+                          ? "bg-white/10"
+                          : "bg-red-600/70")
+                    }
+                    title={
+                      callDevices.micMissing
+                        ? "Microfone indisponível neste dispositivo"
+                        : isMicOn
+                          ? "Desligar microfone"
+                          : "Ligar microfone"
+                    }
                   >
-                    Cancelar
+                    {isMicOn ? <Mic size={18} /> : <MicOff size={18} />}
+                  </button>
+                  <button
+                    disabled={callDevices.camMissing}
+                    onClick={() => {
+                      const next = !isCamOn;
+                      setIsCamOn(next);
+                      if (localStreamRef.current) {
+                        localStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = next));
+                      }
+                      broadcastMediaState(isMicOn, next);
+                    }}
+                    className={
+                      "p-2 rounded-full " +
+                      (callDevices.camMissing
+                        ? "bg-white/5 opacity-50 cursor-not-allowed"
+                        : isCamOn
+                          ? "bg-white/10"
+                          : "bg-red-600/70")
+                    }
+                    title={
+                      callDevices.camMissing
+                        ? "Câmera indisponível neste dispositivo"
+                        : isCamOn
+                          ? "Desligar câmera"
+                          : "Ligar câmera"
+                    }
+                  >
+                    <Camera size={18} />
                   </button>
                   <button
                     onClick={async () => {
                       try {
-                        if (selectedAudioId) {
-                          const s = await navigator.mediaDevices.getUserMedia({
-                            audio: { deviceId: { exact: selectedAudioId } },
-                            video: false,
-                          });
-                          const newTrack = s.getAudioTracks()[0];
-                          if (localStreamRef.current && newTrack) {
-                            peersRef.current.forEach((peer) => {
-                              const sender = peer
-                                .getSenders()
-                                .find((sd) => sd.track?.kind === "audio");
-                              sender?.replaceTrack(newTrack).catch(() => {});
-                            });
-                            localStreamRef.current.getAudioTracks().forEach((t) => t.stop());
-                            localStreamRef.current.addTrack(newTrack);
-                            newTrack.enabled = isMicOn;
-                          }
-                        }
-                        if (selectedVideoId) {
-                          const s = await navigator.mediaDevices.getUserMedia({
-                            video: { deviceId: { exact: selectedVideoId } },
-                            audio: false,
-                          });
-                          const newTrack = s.getVideoTracks()[0];
-                          if (localStreamRef.current && newTrack) {
-                            peersRef.current.forEach((peer) => {
-                              const sender = peer
-                                .getSenders()
-                                .find((sd) => sd.track?.kind === "video");
-                              sender?.replaceTrack(newTrack).catch(() => {});
-                            });
-                            localStreamRef.current.getVideoTracks().forEach((t) => t.stop());
-                            localStreamRef.current.addTrack(newTrack);
-                            newTrack.enabled = isCamOn;
-                            if (localVideoRef.current) {
-                              // @ts-ignore
-                              localVideoRef.current.srcObject = localStreamRef.current;
-                            }
-                          }
-                        }
-                      } catch {}
-                      setShowDevicePanel(false);
+                        const devices = await navigator.mediaDevices.enumerateDevices();
+                        setAudioInputs(devices.filter((d) => d.kind === "audioinput"));
+                        setVideoInputs(devices.filter((d) => d.kind === "videoinput"));
+                        setShowDevicePanel(true);
+                      } catch (err) {
+                        console.error("Falha ao listar dispositivos de áudio/vídeo:", err);
+                      }
                     }}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-500 text-white text-sm"
+                    className="p-2 rounded-full bg-white/10"
+                    title="Trocar dispositivo"
                   >
-                    Aplicar
+                    <RefreshCw size={18} />
                   </button>
+                  {callInfo.active && callInfo.kind !== "voice" && (
+                    <button
+                      onClick={() => void toggleScreenShare()}
+                      className={
+                        "p-2 rounded-full " + (isScreenSharing ? "bg-emerald-600" : "bg-white/10")
+                      }
+                      title={
+                        isScreenSharing ? "Parar compartilhamento de tela" : "Compartilhar tela"
+                      }
+                    >
+                      <Monitor size={18} />
+                    </button>
+                  )}
                 </div>
               </div>
-            </div>
-          </motion.div>
+              {mediaWarning && (
+                <div className="mb-4 max-w-lg rounded-lg border border-amber-400/40 bg-amber-500/15 px-4 py-3 text-center text-sm text-amber-200">
+                  ⚠️ {mediaWarning}
+                </div>
+              )}
+              {callInfo.active ? (
+                callInfo.participants && callInfo.participants.length > 1 ? (
+                  /* Grupo: malha completa — um tile por participante. */
+                  <div className="w-full h-full p-4 flex items-center justify-center overflow-y-auto">
+                    <div
+                      className="grid gap-3 w-full max-w-5xl content-center"
+                      style={{ gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))" }}
+                    >
+                      {callInfo.participants.map((p) => {
+                        const isMe = p === currentUser?.username;
+                        const stream = isMe
+                          ? isScreenSharing
+                            ? screenStreamRef.current
+                            : localStreamRef.current
+                          : remoteStreams[p];
+                        const ms = isMe
+                          ? { micOn: isMicOn, camOn: isCamOn }
+                          : remoteMediaStates[p] || { micOn: true, camOn: true };
+                        const camOk = !!stream && ms.camOn;
+                        return (
+                          <div
+                            key={p}
+                            className="relative aspect-video bg-gray-800 rounded-xl overflow-hidden border border-white/10"
+                          >
+                            <video
+                              autoPlay
+                              playsInline
+                              muted={isMe}
+                              className={"w-full h-full object-cover " + (camOk ? "" : "invisible")}
+                              ref={(el) => {
+                                if (!el || !stream) return;
+                                if (el.srcObject !== stream) {
+                                  // @ts-ignore
+                                  el.srcObject = stream;
+                                }
+                              }}
+                            />
+                            {!camOk && (
+                              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
+                                <div className="w-16 h-16 rounded-full bg-gray-700 flex items-center justify-center text-xl font-semibold text-gray-200">
+                                  {p.charAt(0).toUpperCase()}
+                                </div>
+                              </div>
+                            )}
+                            <div className="absolute bottom-1 left-1 right-1 flex items-center justify-between gap-1">
+                              <span className="text-xs bg-black/50 px-2 py-0.5 rounded-full truncate">
+                                {isMe ? "Você" : p}
+                              </span>
+                              {!ms.micOn && (
+                                <span className="text-red-400 bg-black/50 p-1 rounded-full shrink-0">
+                                  <MicOff size={12} />
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : callInfo.kind === "voice" ? (
+                  /* Voz (DM): avatar + status, sem vídeo. */
+                  <div className="flex flex-col items-center gap-6 px-4 text-center">
+                    <div className="relative">
+                      <div className="w-32 h-32 rounded-full bg-gray-700 flex items-center justify-center">
+                        <User size={64} className="text-gray-300" />
+                      </div>
+                      {!remoteMediaState.micOn && (
+                        <span className="absolute bottom-1 right-1 bg-red-500 p-2 rounded-full border border-white/20">
+                          <MicOff size={16} />
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="text-2xl font-semibold">
+                      {otherUserInDM || callInfo.to || callInfo.from}
+                    </h2>
+                    <p className="text-gray-400">
+                      {callStatus === "Chamando" ? "Chamando..." : "Conectado"}
+                    </p>
+                    <button
+                      onClick={() => endCall(true)}
+                      className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
+                      title="Encerrar"
+                    >
+                      <Phone size={28} className="transform rotate-135" />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="relative w-full h-full flex items-center justify-center">
+                    <video
+                      ref={remoteVideoRef}
+                      autoPlay
+                      playsInline
+                      className="w-full h-full object-cover opacity-90"
+                    />
+                    {!remoteMediaState.camOn && (
+                      <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-white">
+                        <div className="text-sm bg-white/10 px-4 py-2 rounded-full border border-white/20">
+                          Câmera do contato desligada
+                        </div>
+                      </div>
+                    )}
+                    {!remoteMediaState.micOn && (
+                      <div className="absolute top-4 right-4 bg-black/40 px-2 py-1 rounded-full border border-white/20 flex items-center gap-1">
+                        <MicOff size={14} /> <span className="text-xs">Mic desligado</span>
+                      </div>
+                    )}
+                    <div className="absolute top-4 left-4 w-40">
+                      <video
+                        ref={localVideoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className="w-40 h-28 object-cover rounded-lg border border-white/20 shadow-lg"
+                      />
+                    </div>
+                    <div className="absolute bottom-10 left-1/2 -translate-x-1/2">
+                      <button
+                        onClick={() => endCall(true)}
+                        className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
+                        title="Encerrar"
+                      >
+                        <Phone size={28} className="transform rotate-135" />
+                      </button>
+                    </div>
+                  </div>
+                )
+              ) : callInfo.incoming ? (
+                <div className="flex flex-col items-center gap-6">
+                  <div className="w-32 h-32 rounded-full bg-gray-700 flex items-center justify-center relative">
+                    <div className="absolute inset-0 rounded-full border-4 border-emerald-500 animate-ping opacity-20"></div>
+                    <User size={64} className="text-gray-300" />
+                  </div>
+                  <h2 className="text-2xl font-semibold">{callInfo.from}</h2>
+                  <p className="text-gray-400">
+                    {callStatus === "Conectado"
+                      ? "Conectado"
+                      : callInfo.participants && callInfo.participants.length > 1
+                        ? "Chamada de grupo"
+                        : callInfo.kind === "voice"
+                          ? "Chamada de voz"
+                          : "Chamada de vídeo"}
+                  </p>
+                  <div className="flex gap-8">
+                    <button
+                      onClick={acceptCall}
+                      className="bg-emerald-500 p-4 rounded-full hover:bg-emerald-600 transition-colors shadow-lg"
+                      title="Atender"
+                    >
+                      {callInfo.kind === "voice" ? <Phone size={28} /> : <Video size={28} />}
+                    </button>
+                    <button
+                      onClick={() => endCall(true)}
+                      className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
+                      title="Recusar"
+                    >
+                      <Phone size={28} className="transform rotate-135" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center gap-6">
+                  <div className="w-32 h-32 rounded-full bg-gray-700 flex items-center justify-center relative">
+                    <div className="absolute inset-0 rounded-full border-4 border-emerald-500 animate-ping opacity-20"></div>
+                    <User size={64} className="text-gray-300" />
+                  </div>
+                  <h2 className="text-2xl font-semibold">
+                    {activeChat?.type === "group" ? activeChat.name : otherUserInDM || callInfo.to}
+                  </h2>
+                  <p className="text-gray-400 animate-pulse">
+                    {callStatus === "Conectado" ? "Conectado" : "Chamando..."}
+                  </p>
+                  <button
+                    onClick={() => endCall(true)}
+                    className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
+                    title="Cancelar"
+                  >
+                    <Phone size={28} className="transform rotate-135" />
+                  </button>
+                </div>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Device panel */}
+        <AnimatePresence>
+          {showDevicePanel && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-[130] bg-black/50 flex items-center justify-center p-4"
+            >
+              <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+                <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
+                  <h3 className="font-semibold text-gray-800">Selecionar dispositivos</h3>
+                  <button
+                    onClick={() => setShowDevicePanel(false)}
+                    className="text-gray-500 hover:text-gray-700"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+                <div className="p-4 space-y-4">
+                  <div>
+                    <div className="text-sm font-semibold text-gray-700 mb-1.5">Microfone</div>
+                    <div className="space-y-2 max-h-40 overflow-y-auto">
+                      {audioInputs.map((d) => (
+                        <label key={d.deviceId} className="flex items-center gap-2 text-sm">
+                          <input
+                            type="radio"
+                            name="audio-in"
+                            checked={selectedAudioId === d.deviceId}
+                            onChange={() => setSelectedAudioId(d.deviceId)}
+                          />
+                          <span className="text-gray-700">{d.label || "Microfone"}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold text-gray-700 mb-1.5">Câmera</div>
+                    <div className="space-y-2 max-h-40 overflow-y-auto">
+                      {videoInputs.map((d) => (
+                        <label key={d.deviceId} className="flex items-center gap-2 text-sm">
+                          <input
+                            type="radio"
+                            name="video-in"
+                            checked={selectedVideoId === d.deviceId}
+                            onChange={() => setSelectedVideoId(d.deviceId)}
+                          />
+                          <span className="text-gray-700">{d.label || "Câmera"}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="pt-2 flex justify-end gap-2">
+                    <button
+                      onClick={() => setShowDevicePanel(false)}
+                      className="px-3 py-1.5 rounded-lg border text-sm"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      onClick={async () => {
+                        try {
+                          if (selectedAudioId) {
+                            const s = await navigator.mediaDevices.getUserMedia({
+                              audio: { deviceId: { exact: selectedAudioId } },
+                              video: false,
+                            });
+                            const newTrack = s.getAudioTracks()[0];
+                            if (localStreamRef.current && newTrack) {
+                              peersRef.current.forEach((peer) => {
+                                const sender = peer
+                                  .getSenders()
+                                  .find((sd) => sd.track?.kind === "audio");
+                                sender?.replaceTrack(newTrack).catch(() => {});
+                              });
+                              localStreamRef.current.getAudioTracks().forEach((t) => t.stop());
+                              localStreamRef.current.addTrack(newTrack);
+                              newTrack.enabled = isMicOn;
+                            }
+                          }
+                          if (selectedVideoId) {
+                            const s = await navigator.mediaDevices.getUserMedia({
+                              video: { deviceId: { exact: selectedVideoId } },
+                              audio: false,
+                            });
+                            const newTrack = s.getVideoTracks()[0];
+                            if (localStreamRef.current && newTrack) {
+                              peersRef.current.forEach((peer) => {
+                                const sender = peer
+                                  .getSenders()
+                                  .find((sd) => sd.track?.kind === "video");
+                                sender?.replaceTrack(newTrack).catch(() => {});
+                              });
+                              localStreamRef.current.getVideoTracks().forEach((t) => t.stop());
+                              localStreamRef.current.addTrack(newTrack);
+                              newTrack.enabled = isCamOn;
+                              if (localVideoRef.current) {
+                                // @ts-ignore
+                                localVideoRef.current.srcObject = localStreamRef.current;
+                              }
+                            }
+                          }
+                        } catch {}
+                        setShowDevicePanel(false);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-500 text-white text-sm"
+                    >
+                      Aplicar
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+        <StatusViewer
+          statuses={activeStatuses}
+          onClose={() => setActiveStatuses(null)}
+          currentUser={currentUser}
+          onViewed={(id) => {
+            // Marca como visto nas duas listas: a do topo (anel lateral) e a
+            // que está aberta no visualizador.
+            const mark = (list: any[] | null) =>
+              list ? list.map((s) => (s.id === id ? { ...s, viewedByViewer: true } : s)) : list;
+            setStatuses(mark);
+            setActiveStatuses(mark);
+          }}
+        />
+
+        {/* Create Group Modal */}
+        <CreateGroupModal
+          isOpen={isCreateGroupOpen}
+          onClose={() => setIsCreateGroupOpen(false)}
+          currentUser={currentUser}
+          onGroupCreated={(group) => {
+            setChats((prev) =>
+              prev.some((c) => c.id === group.id)
+                ? prev
+                : [group, ...prev].sort(
+                    (a, b) =>
+                      new Date(b.last_timestamp).getTime() - new Date(a.last_timestamp).getTime(),
+                  ),
+            );
+            setActiveChatId(group.id);
+            setIsSidebarOpen(false);
+          }}
+        />
+
+        {/* Group Management Modal */}
+        <GroupInfoModal
+          isOpen={isGroupInfoOpen && activeChat?.type === "group"}
+          onClose={() => setIsGroupInfoOpen(false)}
+          chat={activeChat}
+          currentUser={currentUser}
+          onGroupUpdated={handleGroupUpdated}
+          onGroupRemoved={handleGroupRemoved}
+        />
+
+        {/* User Profile Modal */}
+        <UserProfileModal
+          isOpen={isProfileOpen}
+          onClose={() => setIsProfileOpen(false)}
+          currentUser={currentUser}
+          onUpdate={(user) => {
+            setCurrentUser(user);
+            localStorage.setItem("chat_user", JSON.stringify(user));
+          }}
+        />
+
+        {/* Contact List Modal */}
+        <ContactListModal
+          isOpen={isContactListOpen}
+          onClose={() => setIsContactListOpen(false)}
+          currentUser={currentUser}
+          onChatStart={(userId) => {
+            const id = dmChatId(currentUser.username, userId);
+            setActiveChatId(id);
+            setIsContactListOpen(false);
+            setIsSidebarOpen(false);
+          }}
+        />
+
+        {/* Admin Panel (only for role=admin) */}
+        {isAdminPanelOpen && currentUser?.role === "admin" && (
+          <AdminPanel onClose={() => setIsAdminPanelOpen(false)} />
         )}
-      </AnimatePresence>
-      <StatusViewer
-        statuses={activeStatuses}
-        onClose={() => setActiveStatuses(null)}
-        currentUser={currentUser}
-        onViewed={(id) => {
-          // Marca como visto nas duas listas: a do topo (anel lateral) e a
-          // que está aberta no visualizador.
-          const mark = (list: any[] | null) =>
-            list ? list.map((s) => (s.id === id ? { ...s, viewedByViewer: true } : s)) : list;
-          setStatuses(mark);
-          setActiveStatuses(mark);
-        }}
-      />
 
-      {/* Create Group Modal */}
-      <CreateGroupModal
-        isOpen={isCreateGroupOpen}
-        onClose={() => setIsCreateGroupOpen(false)}
-        currentUser={currentUser}
-        onGroupCreated={(group) => {
-          setChats((prev) =>
-            prev.some((c) => c.id === group.id)
-              ? prev
-              : [group, ...prev].sort(
-                  (a, b) =>
-                    new Date(b.last_timestamp).getTime() - new Date(a.last_timestamp).getTime(),
-                ),
-          );
-          setActiveChatId(group.id);
-          setIsSidebarOpen(false);
-        }}
-      />
+        {/* Broadcast para várias conversas */}
+        <BroadcastModal
+          isOpen={isBroadcastOpen}
+          onClose={() => setIsBroadcastOpen(false)}
+          chats={chats}
+        />
 
-      {/* Group Management Modal */}
-      <GroupInfoModal
-        isOpen={isGroupInfoOpen && activeChat?.type === "group"}
-        onClose={() => setIsGroupInfoOpen(false)}
-        chat={activeChat}
-        currentUser={currentUser}
-        onGroupUpdated={handleGroupUpdated}
-        onGroupRemoved={handleGroupRemoved}
-      />
+        {/* Histórico de chamadas */}
+        <CallsModal
+          isOpen={isCallsOpen}
+          onClose={() => setIsCallsOpen(false)}
+          onChatStart={(chatId) => {
+            setActiveChatId(chatId);
+            setIsSidebarOpen(false);
+          }}
+        />
 
-      {/* User Profile Modal */}
-      <UserProfileModal
-        isOpen={isProfileOpen}
-        onClose={() => setIsProfileOpen(false)}
-        currentUser={currentUser}
-        onUpdate={(user) => {
-          setCurrentUser(user);
-          localStorage.setItem("chat_user", JSON.stringify(user));
-        }}
-      />
-
-      {/* Contact List Modal */}
-      <ContactListModal
-        isOpen={isContactListOpen}
-        onClose={() => setIsContactListOpen(false)}
-        currentUser={currentUser}
-        onChatStart={(userId) => {
-          const id = dmChatId(currentUser.username, userId);
-          setActiveChatId(id);
-          setIsContactListOpen(false);
-          setIsSidebarOpen(false);
-        }}
-      />
-
-      {/* Admin Panel (only for role=admin) */}
-      {isAdminPanelOpen && currentUser?.role === "admin" && (
-        <AdminPanel onClose={() => setIsAdminPanelOpen(false)} />
-      )}
-
-      {/* Broadcast para várias conversas */}
-      <BroadcastModal
-        isOpen={isBroadcastOpen}
-        onClose={() => setIsBroadcastOpen(false)}
-        chats={chats}
-      />
-
-      {/* Histórico de chamadas */}
-      <CallsModal
-        isOpen={isCallsOpen}
-        onClose={() => setIsCallsOpen(false)}
-        onChatStart={(chatId) => {
-          setActiveChatId(chatId);
-          setIsSidebarOpen(false);
-        }}
-      />
-
-      {/* Contato salvo que acabou de se registrar */}
-      {contactJoined && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 bg-white dark:bg-gray-800 border border-emerald-200 dark:border-emerald-800 shadow-xl rounded-2xl px-4 py-3 flex items-center gap-3 max-w-[92vw]">
-          <div className="w-10 h-10 rounded-full bg-emerald-100 dark:bg-emerald-900 flex items-center justify-center overflow-hidden shrink-0">
-            {contactJoined.avatar ? (
-              <img src={contactJoined.avatar} className="w-full h-full object-cover" />
-            ) : (
-              <User size={20} className="text-emerald-600" />
-            )}
+        {/* Contato salvo que acabou de se registrar */}
+        {contactJoined && (
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 bg-white dark:bg-gray-800 border border-emerald-200 dark:border-emerald-800 shadow-xl rounded-2xl px-4 py-3 flex items-center gap-3 max-w-[92vw]">
+            <div className="w-10 h-10 rounded-full bg-emerald-100 dark:bg-emerald-900 flex items-center justify-center overflow-hidden shrink-0">
+              {contactJoined.avatar ? (
+                <img src={contactJoined.avatar} className="w-full h-full object-cover" />
+              ) : (
+                <User size={20} className="text-emerald-600" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate">
+                {contactJoined.username} está no EaE instant
+              </p>
+              <p className="text-xs text-gray-500">Salvo nos seus contatos</p>
+            </div>
+            <button
+              onClick={() => {
+                const id = dmChatId(currentUser.username, contactJoined.username);
+                setActiveChatId(id);
+                setIsSidebarOpen(false);
+                setContactJoined(null);
+              }}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 shrink-0"
+            >
+              Iniciar conversa
+            </button>
+            <button
+              onClick={() => setContactJoined(null)}
+              title="Dispensar"
+              className="p-1 rounded-full text-gray-400 hover:text-gray-600 shrink-0"
+            >
+              <X size={16} />
+            </button>
           </div>
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-gray-800 dark:text-gray-100 truncate">
-              {contactJoined.username} está no EaE instant
-            </p>
-            <p className="text-xs text-gray-500">Salvo nos seus contatos</p>
-          </div>
-          <button
-            onClick={() => {
-              const id = dmChatId(currentUser.username, contactJoined.username);
-              setActiveChatId(id);
-              setIsSidebarOpen(false);
-              setContactJoined(null);
-            }}
-            className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 shrink-0"
-          >
-            Iniciar conversa
-          </button>
-          <button
-            onClick={() => setContactJoined(null)}
-            title="Dispensar"
-            className="p-1 rounded-full text-gray-400 hover:text-gray-600 shrink-0"
-          >
-            <X size={16} />
-          </button>
-        </div>
-      )}
-    </div>
+        )}
+      </div>
+    </MotionConfig>
   );
 }
