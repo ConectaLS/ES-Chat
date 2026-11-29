@@ -519,6 +519,31 @@ const main = async () => {
     JSON.stringify({ status: callsRes.status, n: callsRes.data?.length }),
   );
 
+  // 25. start_call de grupo preserva o roster de participantes
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "start_call",
+      payload: {
+        chatId: msgGroupId,
+        from: admin,
+        to: member,
+        kind: "video",
+        offer: { sdp: "group" },
+        participants: [admin, member, guest],
+      },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "start_call");
+  check(
+    "F4: start_call de grupo entrega participants",
+    !!ev &&
+      Array.isArray(ev.payload.participants) &&
+      ev.payload.participants.length === 3 &&
+      ev.payload.kind === "video",
+    JSON.stringify(ev && ev.payload.participants),
+  );
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });

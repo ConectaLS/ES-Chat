@@ -1244,6 +1244,7 @@ const ChatWindow = ({
   onDeleteChat,
   onStartVideoCall,
   onStartVoiceCall,
+  onStartGroupCall,
   onOpenGroupInfo,
   isMuted,
   onToggleMute,
@@ -1271,6 +1272,7 @@ const ChatWindow = ({
   onDeleteChat: () => void;
   onStartVideoCall?: () => void;
   onStartVoiceCall?: () => void;
+  onStartGroupCall?: () => void;
   onOpenGroupInfo: () => void;
   isMuted: boolean;
   onToggleMute: () => void;
@@ -2386,6 +2388,18 @@ const ChatWindow = ({
                 title="Chamada de Vídeo"
               >
                 <Video size={20} />
+              </button>
+            )}
+            {chat.type === "group" && (
+              <button
+                onClick={() => onStartGroupCall && onStartGroupCall()}
+                className={cn(
+                  "p-2 rounded-full transition-colors",
+                  isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200",
+                )}
+                title="Chamada em grupo"
+              >
+                <Phone size={20} />
               </button>
             )}
             {chat.type === "group" && (
@@ -5252,6 +5266,10 @@ export default function App() {
     chatId?: string;
     offer?: any;
     kind?: "voice" | "video";
+    /** Eu iniciei e estou aguardando atender (DM ou grupo). */
+    outgoing?: boolean;
+    /** Roster da chamada em grupo (todos os participantes, incluindo eu). */
+    participants?: string[];
   }>({ active: false, incoming: false });
   const [callStatus, setCallStatus] = useState<"Chamando" | "Conectado" | "Idle">("Idle");
   const [isMicOn, setIsMicOn] = useState(true);
@@ -5270,6 +5288,45 @@ export default function App() {
   const [quality, setQuality] = useState<{ rtt?: number; bitrateKbps?: number; label: string }>({
     label: "—",
   });
+
+  // --- Chamadas em grupo (mesh) e compartilhamento de tela -------------------
+  // O socket e o callInfo vêm das closures do login nos handlers do WS; sem
+  // refs, tudo que roda via evento usaria valores obsoletos (null/stale).
+  const socketRef = useRef<WebSocket | null>(null);
+  const callInfoRef = useRef(callInfo);
+  const micOnRef = useRef(true);
+  const camOnRef = useRef(true);
+  /** Um peer por participante (chave = username do outro lado). */
+  const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  /** ICE recebido antes do setRemoteDescription — enfileirado e descarregado. */
+  const pendingIceRef = useRef<Map<string, any[]>>(new Map());
+  /** Ofertas recebidas enquanto já estou em outra chamada no mesmo chat. */
+  const pendingOffersRef = useRef<
+    Map<string, { offer: any; kind: "voice" | "video"; chatId?: string; participants?: string[] }>
+  >(new Map());
+  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+  const [remoteMediaStates, setRemoteMediaStates] = useState<
+    Record<string, { micOn: boolean; camOn: boolean }>
+  >({});
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const screenTrackRef = useRef<MediaStreamTrack | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+
+  useEffect(() => {
+    callInfoRef.current = callInfo;
+  }, [callInfo]);
+  useEffect(() => {
+    micOnRef.current = isMicOn;
+  }, [isMicOn]);
+  useEffect(() => {
+    camOnRef.current = isCamOn;
+  }, [isCamOn]);
+
+  /** Envio seguro: os handlers do WS não podem depender do `socket` do closure. */
+  const wsSend = (payload: unknown) => {
+    const s = socketRef.current;
+    if (s && s.readyState === WebSocket.OPEN) s.send(JSON.stringify(payload));
+  };
 
   const activeChatIdRef = useRef<string | null>(null);
 
@@ -5387,6 +5444,7 @@ export default function App() {
     localStorage.removeItem("chat_token");
     setCurrentUser(null);
     setSocket(null);
+    socketRef.current = null;
   };
 
   useEffect(() => {
@@ -5599,7 +5657,7 @@ export default function App() {
         setIsConnected(false);
       };
 
-      ws.onmessage = (event) => {
+      ws.onmessage = async (event) => {
         const message = JSON.parse(event.data);
         if (message.type === "chat_message") {
           const payload = message.payload;
@@ -5893,58 +5951,152 @@ export default function App() {
           const { chatId } = message.payload || {};
           if (chatId) handleGroupRemoved(chatId);
         } else if (message.type === "start_call") {
-          const { chatId, from, to, offer, kind } = message.payload || {};
-          if (currentUser && to === currentUser.username) {
+          const { chatId, from, to, offer, kind, participants } = message.payload || {};
+          if (currentUser && to === currentUser.username && from && offer) {
             const callKind = kind === "voice" ? "voice" : "video";
-            setCallInfo({ active: false, incoming: true, from, to, chatId, offer, kind: callKind });
-            startRingtone();
+            const roster: string[] | undefined =
+              Array.isArray(participants) && participants.length
+                ? participants.filter((p: any) => typeof p === "string")
+                : undefined;
+            const ci = callInfoRef.current;
+            const busyOther =
+              ci.chatId && chatId !== ci.chatId && (ci.active || ci.incoming || ci.outgoing);
+            const activeHere = ci.active && chatId === ci.chatId;
+            const outgoingHere = !ci.active && !ci.incoming && ci.outgoing && ci.chatId === chatId;
 
-            const prefs = notifPrefsRef.current;
-            const callLabel = callKind === "voice" ? "Chamada de voz" : "Chamada de vídeo";
-            if (prefs.enabled && !(chatId && prefs.mutedChats.includes(chatId))) {
-              playAlert("call");
-              if (isNative()) {
-                void nativeNotifyCall({
-                  title: `${callLabel} de ${from}`,
-                  body: "Toque para atender",
-                  chatId,
-                });
-              } else {
-                showDesktopNotification({
-                  title: `${callLabel} de ${from}`,
-                  body: "Toque para atender",
-                  tag: `call-${from}`,
-                  onClick: () => window.focus(),
-                });
+            if (busyOther) {
+              // Ocupado em outra conversa: recusa com end_call direto ao remetente.
+              wsSend({
+                type: "end_call",
+                payload: { chatId, from: currentUser.username, to: from },
+              });
+            } else if (activeHere) {
+              // Já estou na chamada deste chat (mesh): responde na hora.
+              void autoAnswerPeer(from, chatId, offer, callKind);
+            } else if (outgoingHere) {
+              // Início simultâneo: quem tem o username menor ignora a oferta
+              // alheia (a dele será respondida), o maior descarta a própria e
+              // responde — evita glare com duas ofertas para o mesmo par.
+              if (currentUser.username > from) {
+                void autoAnswerPeer(from, chatId, offer, callKind);
+              }
+            } else if (ci.incoming && ci.from === from && ci.chatId === chatId) {
+              // Oferta repetida de quem já está tocando aqui — ignorada.
+            } else if (ci.incoming && chatId === ci.chatId) {
+              // Terceiro participante chegou enquanto decido atender.
+              pendingOffersRef.current.set(from, {
+                offer,
+                kind: callKind,
+                chatId,
+                participants: roster,
+              });
+            } else {
+              // Livre: mostra a UI de chamada recebida.
+              setCallInfo({
+                active: false,
+                incoming: true,
+                from,
+                to: currentUser.username,
+                chatId,
+                offer,
+                kind: callKind,
+                participants: roster,
+              });
+              startRingtone();
+
+              const prefs = notifPrefsRef.current;
+              const callLabel =
+                roster && roster.length > 1
+                  ? "Chamada de grupo"
+                  : callKind === "voice"
+                    ? "Chamada de voz"
+                    : "Chamada de vídeo";
+              if (prefs.enabled && !(chatId && prefs.mutedChats.includes(chatId))) {
+                playAlert("call");
+                if (isNative()) {
+                  void nativeNotifyCall({
+                    title: `${callLabel} de ${from}`,
+                    body: "Toque para atender",
+                    chatId,
+                  });
+                } else {
+                  showDesktopNotification({
+                    title: `${callLabel} de ${from}`,
+                    body: "Toque para atender",
+                    tag: `call-${from}`,
+                    onClick: () => window.focus(),
+                  });
+                }
               }
             }
           }
         } else if (message.type === "accept_call") {
-          const { to, answer } = message.payload || {};
-          if (!currentUser || to !== currentUser.username) return;
+          const { from, to, answer, chatId } = message.payload || {};
+          if (!currentUser || to !== currentUser.username || !from || !answer) return;
           stopRingtones();
-          if (peerRef.current) {
-            peerRef.current.setRemoteDescription(new RTCSessionDescription(answer));
-            setCallInfo((prev) => ({ ...prev, active: true, incoming: false }));
-            setCallStatus("Conectado");
+          const pc = peersRef.current.get(from) || peerRef.current;
+          if (pc) {
+            try {
+              await pc.setRemoteDescription(new RTCSessionDescription(answer));
+              await flushIce(from);
+              setCallInfo((prev) => ({ ...prev, active: true, incoming: false, outgoing: false }));
+              setCallStatus("Conectado");
+              await processPendingOffers(chatId || callInfoRef.current.chatId);
+            } catch {}
           }
         } else if (message.type === "ice_candidate") {
-          const { to, candidate } = message.payload || {};
+          const { from, to, candidate } = message.payload || {};
           if (!currentUser || to !== currentUser.username) return;
-          if (peerRef.current && candidate) {
-            peerRef.current.addIceCandidate(new RTCIceCandidate(candidate));
-          }
+          if (from) addIce(from, candidate);
         } else if (message.type === "media_state") {
-          const { to, micOn, camOn } = message.payload || {};
+          const { from, to, micOn, camOn } = message.payload || {};
           if (!currentUser || to !== currentUser.username) return;
           setRemoteMediaState({ micOn: !!micOn, camOn: !!camOn });
+          if (from) {
+            setRemoteMediaStates((prev) => ({
+              ...prev,
+              [from]: { micOn: !!micOn, camOn: !!camOn },
+            }));
+          }
         } else if (message.type === "end_call") {
-          const { from, to } = message.payload || {};
+          const { from, to, participants } = message.payload || {};
           const involvesMe = from === currentUser.username || to === currentUser.username;
-          if (involvesMe) endCall(false);
+          if (!involvesMe) return;
+          if (Array.isArray(participants) && participants.length > 0) {
+            // Grupo: só remove o par com quem saiu; a chamada segue com os demais.
+            const leaving = from === currentUser.username ? to : from;
+            if (leaving) {
+              const pc = peersRef.current.get(leaving);
+              if (pc) {
+                try {
+                  pc.close();
+                } catch {}
+                peersRef.current.delete(leaving);
+                if (peerRef.current === pc) peerRef.current = null;
+              }
+              pendingIceRef.current.delete(leaving);
+              pendingOffersRef.current.delete(leaving);
+              setRemoteStreams((prev) => {
+                if (!(leaving in prev)) return prev;
+                const next = { ...prev };
+                delete next[leaving];
+                return next;
+              });
+              setRemoteMediaStates((prev) => {
+                if (!(leaving in prev)) return prev;
+                const next = { ...prev };
+                delete next[leaving];
+                return next;
+              });
+            }
+            if (peersRef.current.size === 0) endCall(false);
+          } else {
+            endCall(false);
+          }
         }
       };
 
+      socketRef.current = ws;
       setSocket(ws);
     };
 
@@ -6272,7 +6424,10 @@ export default function App() {
     }
   };
 
-  const createPeer = async (target: string, chatIdOverride?: string) => {
+  const createPeer = async (
+    target: string,
+    chatIdOverride?: string,
+  ): Promise<RTCPeerConnection | null> => {
     const callChatId = chatIdOverride || activeChatId;
     let iceServers = [
       { urls: "stun:stun.l.google.com:19302" },
@@ -6285,28 +6440,39 @@ export default function App() {
         iceServers = data.iceServers;
       }
     } catch {}
+    // Um peer por participante: substitui (fechando) um par anterior se existir.
+    const previous = peersRef.current.get(target);
+    if (previous) {
+      try {
+        previous.close();
+      } catch {}
+      if (peerRef.current === previous) peerRef.current = null;
+    }
     const pc = new RTCPeerConnection({ iceServers });
     pc.onicecandidate = (e) => {
-      if (e.candidate && socket && callChatId && currentUser) {
-        socket.send(
-          JSON.stringify({
-            type: "ice_candidate",
-            payload: {
-              chatId: callChatId,
-              from: currentUser.username,
-              to: target,
-              candidate: e.candidate,
-            },
-          }),
-        );
+      if (e.candidate && callChatId && currentUser) {
+        wsSend({
+          type: "ice_candidate",
+          payload: {
+            chatId: callChatId,
+            from: currentUser.username,
+            to: target,
+            candidate: e.candidate,
+          },
+        });
       }
     };
     pc.ontrack = (e) => {
       const stream = e.streams[0];
-      remoteStreamRef.current = stream;
-      if (remoteVideoRef.current) {
-        // @ts-ignore
-        remoteVideoRef.current.srcObject = stream;
+      // No grupo cada par tem seu próprio stream; o DM mantém o caminho
+      // antigo do <video> grande (remoteVideoRef).
+      setRemoteStreams((prev) => ({ ...prev, [target]: stream }));
+      if (peersRef.current.size <= 1) {
+        remoteStreamRef.current = stream;
+        if (remoteVideoRef.current) {
+          // @ts-ignore
+          remoteVideoRef.current.srcObject = stream;
+        }
       }
     };
     pc.onconnectionstatechange = () => {
@@ -6358,7 +6524,9 @@ export default function App() {
         .getTracks()
         .forEach((t) => pc.addTrack(t, localStreamRef.current as MediaStream));
     }
+    peersRef.current.set(target, pc);
     peerRef.current = pc;
+    return pc;
   };
 
   const sendMediaState = (
@@ -6367,50 +6535,145 @@ export default function App() {
     targetOverride?: string,
     chatIdOverride?: string,
   ) => {
-    if (!socket || !currentUser) return;
+    if (!currentUser) return;
+    const info = callInfoRef.current;
     const target =
-      targetOverride ||
-      (callInfo.to && callInfo.to !== currentUser.username ? callInfo.to : callInfo.from);
+      targetOverride || (info.to && info.to !== currentUser.username ? info.to : info.from);
     if (!target) return;
-    socket.send(
-      JSON.stringify({
-        type: "media_state",
-        payload: {
-          chatId: chatIdOverride || callInfo.chatId,
-          from: currentUser.username,
-          to: target,
-          micOn,
-          camOn,
-        },
-      }),
-    );
+    wsSend({
+      type: "media_state",
+      payload: {
+        chatId: chatIdOverride || info.chatId,
+        from: currentUser.username,
+        to: target,
+        micOn,
+        camOn,
+      },
+    });
+  };
+
+  /** Repassa microfone/câmera a todos os participantes (DM = só o par). */
+  const broadcastMediaState = (micOn: boolean, camOn: boolean, chatIdOverride?: string) => {
+    if (!currentUser) return;
+    const info = callInfoRef.current;
+    const chatId = chatIdOverride || info.chatId;
+    const targets =
+      info.participants && info.participants.length
+        ? info.participants.filter((p) => p !== currentUser.username)
+        : [info.to && info.to !== currentUser.username ? info.to : info.from].filter(
+            (t): t is string => !!t,
+          );
+    for (const t of targets) sendMediaState(micOn, camOn, t, chatId);
+  };
+
+  /** ICE: adiciona agora ou enfileira até o setRemoteDescription. */
+  const addIce = (from: string, candidate: any) => {
+    if (!candidate) return;
+    const pc = peersRef.current.get(from) || peerRef.current;
+    if (pc && pc.remoteDescription) {
+      pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+    } else {
+      const queue = pendingIceRef.current.get(from) || [];
+      queue.push(candidate);
+      pendingIceRef.current.set(from, queue);
+    }
+  };
+
+  const flushIce = async (from: string) => {
+    const pc = peersRef.current.get(from);
+    const queue = pendingIceRef.current.get(from);
+    if (!pc || !queue) return;
+    pendingIceRef.current.delete(from);
+    for (const candidate of queue) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {}
+    }
+  };
+
+  /**
+   * Responde uma oferta recebida sem UI (já estou na chamada do chat, ou
+   * início simultâneo). Usa refs/params porque roda dentro do closure do WS.
+   */
+  const autoAnswerPeer = async (
+    from: string,
+    chatId: string,
+    offer: any,
+    kind: "voice" | "video",
+  ) => {
+    if (!currentUser) return;
+    try {
+      await ensureLocalMedia(kind);
+      let pc = peersRef.current.get(from);
+      if (pc && pc.signalingState === "have-local-offer") {
+        // Glare: minha oferta para este par ainda não foi respondida —
+        // descarto a minha e assumo a papel de quem responde.
+        try {
+          pc.close();
+        } catch {}
+        peersRef.current.delete(from);
+        if (peerRef.current === pc) peerRef.current = null;
+        pc = undefined;
+      }
+      if (!pc) pc = (await createPeer(from, chatId)) as RTCPeerConnection;
+      if (!pc) return;
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      await flushIce(from);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      wsSend({
+        type: "accept_call",
+        payload: { chatId, from: currentUser.username, to: from, answer },
+      });
+      setCallInfo((prev) => ({
+        ...prev,
+        active: true,
+        incoming: false,
+        outgoing: false,
+        chatId: prev.chatId || chatId,
+      }));
+      setCallStatus("Conectado");
+      stopRingtones();
+      broadcastMediaState(micOnRef.current, camOnRef.current, chatId);
+    } catch {}
+  };
+
+  /** Responde ofertas que chegaram enquanto eu tomava uma decisão. */
+  const processPendingOffers = async (chatId?: string) => {
+    if (!currentUser) return;
+    for (const [from, pending] of Array.from(pendingOffersRef.current.entries())) {
+      if (chatId && pending.chatId !== chatId) continue;
+      pendingOffersRef.current.delete(from);
+      await autoAnswerPeer(from, pending.chatId || chatId || "", pending.offer, pending.kind);
+    }
   };
 
   const startCall = async (kind: "voice" | "video") => {
-    if (!socket || !currentUser || !activeChat || !otherUserInDM) {
+    if (!currentUser || !activeChat || !otherUserInDM) {
       alert("Apenas chamadas diretas são suportadas");
       return;
     }
+    if (callInfoRef.current.active || callInfoRef.current.incoming || callInfoRef.current.outgoing)
+      return;
     await ensureLocalMedia(kind);
-    await createPeer(otherUserInDM, activeChat.id);
-    if (!peerRef.current) return;
-    const offer = await peerRef.current.createOffer();
-    await peerRef.current.setLocalDescription(offer);
-    socket.send(
-      JSON.stringify({
-        type: "start_call",
-        payload: {
-          chatId: activeChat.id,
-          from: currentUser.username,
-          to: otherUserInDM,
-          offer,
-          kind,
-        },
-      }),
-    );
+    const pc = await createPeer(otherUserInDM, activeChat.id);
+    if (!pc) return;
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    wsSend({
+      type: "start_call",
+      payload: {
+        chatId: activeChat.id,
+        from: currentUser.username,
+        to: otherUserInDM,
+        offer,
+        kind,
+      },
+    });
     setCallInfo({
       active: false,
       incoming: false,
+      outgoing: true,
       from: currentUser.username,
       to: otherUserInDM,
       chatId: activeChat.id,
@@ -6422,47 +6685,143 @@ export default function App() {
     if (kind === "voice") startRingback();
   };
 
+  /** Chamada em grupo: oferta WebRTC a cada membro (malha completa). */
+  const startGroupCall = async () => {
+    if (!currentUser || !activeChat || activeChat.type !== "group") return;
+    if (callInfoRef.current.active || callInfoRef.current.incoming || callInfoRef.current.outgoing)
+      return;
+    let members: string[] = [];
+    try {
+      const res = await apiFetch(`/api/groups/${activeChat.id}/members`);
+      const data = await res.json();
+      members = (Array.isArray(data.members) ? data.members : [])
+        .map((m: any) => m?.username)
+        .filter((u: any): u is string => typeof u === "string" && u !== currentUser.username);
+    } catch {
+      alert("Não foi possível carregar os participantes do grupo.");
+      return;
+    }
+    if (!members.length) {
+      alert("Este grupo não tem outros participantes.");
+      return;
+    }
+    await ensureLocalMedia("video");
+    const participants = [currentUser.username, ...members];
+    for (const member of members) {
+      const pc = await createPeer(member, activeChat.id);
+      if (!pc) continue;
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      wsSend({
+        type: "start_call",
+        payload: {
+          chatId: activeChat.id,
+          from: currentUser.username,
+          to: member,
+          offer,
+          kind: "video",
+          participants,
+        },
+      });
+      sendMediaState(true, true, member, activeChat.id);
+    }
+    setCallInfo({
+      active: false,
+      incoming: false,
+      outgoing: true,
+      from: currentUser.username,
+      to: members[0],
+      chatId: activeChat.id,
+      kind: "video",
+      participants,
+    });
+    setCallStatus("Chamando");
+    startRingback();
+  };
+
   const acceptCall = async () => {
-    if (!socket || !currentUser || !callInfo.offer || !callInfo.from) return;
+    const info = callInfoRef.current;
+    if (!currentUser || !info.from || !info.offer) return;
     stopRingtones();
-    await ensureLocalMedia(callInfo.kind || "video");
-    await createPeer(callInfo.from, callInfo.chatId);
-    if (!peerRef.current) return;
-    await peerRef.current.setRemoteDescription(new RTCSessionDescription(callInfo.offer));
-    const answer = await peerRef.current.createAnswer();
-    await peerRef.current.setLocalDescription(answer);
-    socket.send(
-      JSON.stringify({
+    try {
+      await ensureLocalMedia(info.kind || "video");
+      const pc = await createPeer(info.from, info.chatId);
+      if (!pc) return;
+      await pc.setRemoteDescription(new RTCSessionDescription(info.offer));
+      await flushIce(info.from);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      wsSend({
         type: "accept_call",
         payload: {
-          chatId: callInfo.chatId,
+          chatId: info.chatId,
           from: currentUser.username,
-          to: callInfo.from,
+          to: info.from,
           answer,
         },
-      }),
-    );
-    setCallInfo((prev) => ({ ...prev, active: true, incoming: false }));
-    setCallStatus("Conectado");
-    sendMediaState(true, (callInfo.kind || "video") === "video", callInfo.from, callInfo.chatId);
+      });
+      setCallInfo((prev) => ({ ...prev, active: true, incoming: false, outgoing: false }));
+      setCallStatus("Conectado");
+      sendMediaState(true, (info.kind || "video") === "video", info.from, info.chatId);
+
+      // Malha: completa os pares que faltam com os demais participantes.
+      // Só quem tem o username menor oferece — cada par tem exatamente uma
+      // oferta; o outro lado responde via autoAnswerPeer/pendingOffers.
+      const others = (info.participants || []).filter(
+        (p) => p !== currentUser.username && p !== info.from,
+      );
+      for (const other of others) {
+        if (currentUser.username < other && !peersRef.current.has(other)) {
+          const oPc = await createPeer(other, info.chatId);
+          if (!oPc) continue;
+          const offer = await oPc.createOffer();
+          await oPc.setLocalDescription(offer);
+          wsSend({
+            type: "start_call",
+            payload: {
+              chatId: info.chatId,
+              from: currentUser.username,
+              to: other,
+              offer,
+              kind: info.kind || "video",
+              participants: info.participants,
+            },
+          });
+          sendMediaState(true, (info.kind || "video") === "video", other, info.chatId);
+        }
+      }
+      await processPendingOffers(info.chatId);
+    } catch {}
   };
 
   const endCall = (notify: boolean = true) => {
     stopRingtones();
-    if (notify && socket && currentUser && (callInfo.to || callInfo.from)) {
-      const target =
-        callInfo.to && callInfo.to !== currentUser.username ? callInfo.to : callInfo.from;
-      socket.send(
-        JSON.stringify({
+    const info = callInfoRef.current;
+    const me = currentUser?.username;
+    if (notify && me && (info.participants?.length || info.to || info.from)) {
+      const targets =
+        info.participants && info.participants.length
+          ? info.participants.filter((p) => p !== me)
+          : [info.to && info.to !== me ? info.to : info.from].filter((t): t is string => !!t);
+      for (const target of targets) {
+        wsSend({
           type: "end_call",
-          payload: {
-            chatId: callInfo.chatId,
-            from: currentUser.username,
-            to: target,
-          },
-        }),
-      );
+          payload: { chatId: info.chatId, from: me, to: target },
+        });
+      }
     }
+    // Compartilhamento de tela: para o track e volta para a câmera.
+    stopScreenShare();
+    peersRef.current.forEach((peer) => {
+      try {
+        peer.close();
+      } catch {}
+    });
+    peersRef.current.clear();
+    pendingIceRef.current.clear();
+    pendingOffersRef.current.clear();
+    setRemoteStreams({});
+    setRemoteMediaStates({});
     if (peerRef.current) {
       peerRef.current.close();
       peerRef.current = null;
@@ -6486,6 +6845,60 @@ export default function App() {
     setCallStatus("Idle");
     setIsMicOn(true);
     setIsCamOn(true);
+    setIsScreenSharing(false);
+    setShowDevicePanel(false);
+  };
+
+  /** Screen share: troca a track de vídeo de todos os pares pela da tela. */
+  const toggleScreenShare = async () => {
+    if (isScreenSharing) {
+      stopScreenShare();
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+      const track = stream.getVideoTracks()[0];
+      if (!track) return;
+      screenStreamRef.current = stream;
+      screenTrackRef.current = track;
+      track.onended = () => stopScreenShare();
+      peersRef.current.forEach((pc) => {
+        const sender = pc.getSenders().find((s) => s.track?.kind === "video");
+        sender?.replaceTrack(track).catch(() => {});
+      });
+      if (localVideoRef.current) {
+        // @ts-ignore
+        localVideoRef.current.srcObject = stream;
+      }
+      setIsScreenSharing(true);
+    } catch {
+      // Usuário cancelou o seletor de janela/tela.
+    }
+  };
+
+  const stopScreenShare = () => {
+    const track = screenTrackRef.current;
+    if (track) {
+      track.onended = null;
+      track.stop();
+    }
+    screenStreamRef.current = null;
+    screenTrackRef.current = null;
+    const camTrack = localStreamRef.current?.getVideoTracks()[0];
+    if (camTrack) {
+      peersRef.current.forEach((pc) => {
+        const sender = pc.getSenders().find((s) => s.track?.kind === "video");
+        sender?.replaceTrack(camTrack).catch(() => {});
+      });
+    }
+    if (localVideoRef.current && localStreamRef.current) {
+      // @ts-ignore
+      localVideoRef.current.srcObject = localStreamRef.current;
+    }
+    setIsScreenSharing(false);
   };
 
   if (!currentUser) {
@@ -6651,6 +7064,7 @@ export default function App() {
               onDeleteChat={handleDeleteChat}
               onStartVideoCall={() => startCall("video")}
               onStartVoiceCall={() => startCall("voice")}
+              onStartGroupCall={() => void startGroupCall()}
               onOpenGroupInfo={() => setIsGroupInfoOpen(true)}
               isMuted={notifPrefs.mutedChats.includes(activeChatId || "")}
               onToggleMute={() => activeChatId && toggleMuteChat(activeChatId)}
@@ -6659,7 +7073,7 @@ export default function App() {
         </div>
       </div>
 
-      {(callInfo.incoming || callInfo.active || callInfo.offer) && (
+      {(callInfo.incoming || callInfo.active || callInfo.offer || callInfo.outgoing) && (
         <div className="fixed inset-0 z-[100] bg-gray-900/95 flex flex-col items-center justify-center text-white">
           <div className="absolute top-0 left-0 w-full p-4 flex items-center justify-between bg-black/30 backdrop-blur-sm">
             <div className="flex items-center gap-3">
@@ -6686,7 +7100,7 @@ export default function App() {
                   if (localStreamRef.current) {
                     localStreamRef.current.getAudioTracks().forEach((t) => (t.enabled = next));
                   }
-                  sendMediaState(next, isCamOn);
+                  broadcastMediaState(next, isCamOn);
                 }}
                 className={"p-2 rounded-full " + (isMicOn ? "bg-white/10" : "bg-red-600/70")}
                 title={isMicOn ? "Desligar microfone" : "Ligar microfone"}
@@ -6700,7 +7114,7 @@ export default function App() {
                   if (localStreamRef.current) {
                     localStreamRef.current.getVideoTracks().forEach((t) => (t.enabled = next));
                   }
-                  sendMediaState(isMicOn, next);
+                  broadcastMediaState(isMicOn, next);
                 }}
                 className={"p-2 rounded-full " + (isCamOn ? "bg-white/10" : "bg-red-600/70")}
                 title={isCamOn ? "Desligar câmera" : "Ligar câmera"}
@@ -6721,38 +7135,97 @@ export default function App() {
               >
                 <RefreshCw size={18} />
               </button>
+              {callInfo.active && callInfo.kind !== "voice" && (
+                <button
+                  onClick={() => void toggleScreenShare()}
+                  className={
+                    "p-2 rounded-full " + (isScreenSharing ? "bg-emerald-600" : "bg-white/10")
+                  }
+                  title={isScreenSharing ? "Parar compartilhamento de tela" : "Compartilhar tela"}
+                >
+                  <Monitor size={18} />
+                </button>
+              )}
             </div>
           </div>
           {callInfo.active ? (
-            <div className="relative w-full h-full flex items-center justify-center">
-              <video
-                ref={remoteVideoRef}
-                autoPlay
-                playsInline
-                className="w-full h-full object-cover opacity-90"
-              />
-              {!remoteMediaState.camOn && (
-                <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-white">
-                  <div className="text-sm bg-white/10 px-4 py-2 rounded-full border border-white/20">
-                    Câmera do contato desligada
-                  </div>
+            callInfo.participants && callInfo.participants.length > 1 ? (
+              /* Grupo: malha completa — um tile por participante. */
+              <div className="w-full h-full p-4 flex items-center justify-center overflow-y-auto">
+                <div
+                  className="grid gap-3 w-full max-w-5xl content-center"
+                  style={{ gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))" }}
+                >
+                  {callInfo.participants.map((p) => {
+                    const isMe = p === currentUser?.username;
+                    const stream = isMe
+                      ? isScreenSharing
+                        ? screenStreamRef.current
+                        : localStreamRef.current
+                      : remoteStreams[p];
+                    const ms = isMe
+                      ? { micOn: isMicOn, camOn: isCamOn }
+                      : remoteMediaStates[p] || { micOn: true, camOn: true };
+                    const camOk = !!stream && ms.camOn;
+                    return (
+                      <div
+                        key={p}
+                        className="relative aspect-video bg-gray-800 rounded-xl overflow-hidden border border-white/10"
+                      >
+                        <video
+                          autoPlay
+                          playsInline
+                          muted={isMe}
+                          className={"w-full h-full object-cover " + (camOk ? "" : "invisible")}
+                          ref={(el) => {
+                            if (!el || !stream) return;
+                            if (el.srcObject !== stream) {
+                              // @ts-ignore
+                              el.srcObject = stream;
+                            }
+                          }}
+                        />
+                        {!camOk && (
+                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
+                            <div className="w-16 h-16 rounded-full bg-gray-700 flex items-center justify-center text-xl font-semibold text-gray-200">
+                              {p.charAt(0).toUpperCase()}
+                            </div>
+                          </div>
+                        )}
+                        <div className="absolute bottom-1 left-1 right-1 flex items-center justify-between gap-1">
+                          <span className="text-xs bg-black/50 px-2 py-0.5 rounded-full truncate">
+                            {isMe ? "Você" : p}
+                          </span>
+                          {!ms.micOn && (
+                            <span className="text-red-400 bg-black/50 p-1 rounded-full shrink-0">
+                              <MicOff size={12} />
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              )}
-              {!remoteMediaState.micOn && (
-                <div className="absolute top-4 right-4 bg-black/40 px-2 py-1 rounded-full border border-white/20 flex items-center gap-1">
-                  <MicOff size={14} /> <span className="text-xs">Mic desligado</span>
-                </div>
-              )}
-              <div className="absolute top-4 left-4 w-40">
-                <video
-                  ref={localVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className="w-40 h-28 object-cover rounded-lg border border-white/20 shadow-lg"
-                />
               </div>
-              <div className="absolute bottom-10 left-1/2 -translate-x-1/2">
+            ) : callInfo.kind === "voice" ? (
+              /* Voz (DM): avatar + status, sem vídeo. */
+              <div className="flex flex-col items-center gap-6 px-4 text-center">
+                <div className="relative">
+                  <div className="w-32 h-32 rounded-full bg-gray-700 flex items-center justify-center">
+                    <User size={64} className="text-gray-300" />
+                  </div>
+                  {!remoteMediaState.micOn && (
+                    <span className="absolute bottom-1 right-1 bg-red-500 p-2 rounded-full border border-white/20">
+                      <MicOff size={16} />
+                    </span>
+                  )}
+                </div>
+                <h2 className="text-2xl font-semibold">
+                  {otherUserInDM || callInfo.to || callInfo.from}
+                </h2>
+                <p className="text-gray-400">
+                  {callStatus === "Chamando" ? "Chamando..." : "Conectado"}
+                </p>
                 <button
                   onClick={() => endCall(true)}
                   className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
@@ -6761,7 +7234,46 @@ export default function App() {
                   <Phone size={28} className="transform rotate-135" />
                 </button>
               </div>
-            </div>
+            ) : (
+              <div className="relative w-full h-full flex items-center justify-center">
+                <video
+                  ref={remoteVideoRef}
+                  autoPlay
+                  playsInline
+                  className="w-full h-full object-cover opacity-90"
+                />
+                {!remoteMediaState.camOn && (
+                  <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-white">
+                    <div className="text-sm bg-white/10 px-4 py-2 rounded-full border border-white/20">
+                      Câmera do contato desligada
+                    </div>
+                  </div>
+                )}
+                {!remoteMediaState.micOn && (
+                  <div className="absolute top-4 right-4 bg-black/40 px-2 py-1 rounded-full border border-white/20 flex items-center gap-1">
+                    <MicOff size={14} /> <span className="text-xs">Mic desligado</span>
+                  </div>
+                )}
+                <div className="absolute top-4 left-4 w-40">
+                  <video
+                    ref={localVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-40 h-28 object-cover rounded-lg border border-white/20 shadow-lg"
+                  />
+                </div>
+                <div className="absolute bottom-10 left-1/2 -translate-x-1/2">
+                  <button
+                    onClick={() => endCall(true)}
+                    className="bg-red-500 p-4 rounded-full hover:bg-red-600 transition-colors shadow-lg"
+                    title="Encerrar"
+                  >
+                    <Phone size={28} className="transform rotate-135" />
+                  </button>
+                </div>
+              </div>
+            )
           ) : callInfo.incoming ? (
             <div className="flex flex-col items-center gap-6">
               <div className="w-32 h-32 rounded-full bg-gray-700 flex items-center justify-center relative">
@@ -6770,7 +7282,13 @@ export default function App() {
               </div>
               <h2 className="text-2xl font-semibold">{callInfo.from}</h2>
               <p className="text-gray-400">
-                {callStatus === "Conectado" ? "Conectado" : "Chamada de vídeo"}
+                {callStatus === "Conectado"
+                  ? "Conectado"
+                  : callInfo.participants && callInfo.participants.length > 1
+                    ? "Chamada de grupo"
+                    : callInfo.kind === "voice"
+                      ? "Chamada de voz"
+                      : "Chamada de vídeo"}
               </p>
               <div className="flex gap-8">
                 <button
@@ -6778,7 +7296,7 @@ export default function App() {
                   className="bg-emerald-500 p-4 rounded-full hover:bg-emerald-600 transition-colors shadow-lg"
                   title="Atender"
                 >
-                  <Video size={28} />
+                  {callInfo.kind === "voice" ? <Phone size={28} /> : <Video size={28} />}
                 </button>
                 <button
                   onClick={() => endCall(true)}
@@ -6795,7 +7313,9 @@ export default function App() {
                 <div className="absolute inset-0 rounded-full border-4 border-emerald-500 animate-ping opacity-20"></div>
                 <User size={64} className="text-gray-300" />
               </div>
-              <h2 className="text-2xl font-semibold">{otherUserInDM}</h2>
+              <h2 className="text-2xl font-semibold">
+                {activeChat?.type === "group" ? activeChat.name : otherUserInDM || callInfo.to}
+              </h2>
               <p className="text-gray-400 animate-pulse">
                 {callStatus === "Conectado" ? "Conectado" : "Chamando..."}
               </p>
@@ -6880,10 +7400,12 @@ export default function App() {
                           });
                           const newTrack = s.getAudioTracks()[0];
                           if (localStreamRef.current && newTrack) {
-                            const sender = peerRef.current
-                              ?.getSenders()
-                              .find((sd) => sd.track?.kind === "audio");
-                            sender?.replaceTrack(newTrack);
+                            peersRef.current.forEach((peer) => {
+                              const sender = peer
+                                .getSenders()
+                                .find((sd) => sd.track?.kind === "audio");
+                              sender?.replaceTrack(newTrack).catch(() => {});
+                            });
                             localStreamRef.current.getAudioTracks().forEach((t) => t.stop());
                             localStreamRef.current.addTrack(newTrack);
                             newTrack.enabled = isMicOn;
@@ -6896,10 +7418,12 @@ export default function App() {
                           });
                           const newTrack = s.getVideoTracks()[0];
                           if (localStreamRef.current && newTrack) {
-                            const sender = peerRef.current
-                              ?.getSenders()
-                              .find((sd) => sd.track?.kind === "video");
-                            sender?.replaceTrack(newTrack);
+                            peersRef.current.forEach((peer) => {
+                              const sender = peer
+                                .getSenders()
+                                .find((sd) => sd.track?.kind === "video");
+                              sender?.replaceTrack(newTrack).catch(() => {});
+                            });
                             localStreamRef.current.getVideoTracks().forEach((t) => t.stop());
                             localStreamRef.current.addTrack(newTrack);
                             newTrack.enabled = isCamOn;
