@@ -58,6 +58,11 @@ import {
   ChevronRight,
   FileText,
   Download,
+  Smartphone,
+  QrCode,
+  Copy,
+  ScrollText,
+  Database,
 } from "lucide-react";
 import { motion, AnimatePresence, MotionConfig } from "motion/react";
 import { Message, Chat, GroupMember } from "./types";
@@ -758,12 +763,18 @@ const formatBytes = (bytes: number) => {
 // Painel exclusivo do usuário com role "admin" (botão na sidebar + endpoints
 // /api/admin/* no servidor). Abre em tela cheia e fecha com Esc.
 const AdminPanel = ({ onClose }: { onClose: () => void }) => {
-  const [tab, setTab] = useState<"overview" | "users" | "messages">("overview");
+  const [tab, setTab] = useState<"overview" | "users" | "messages" | "security">("overview");
   const [stats, setStats] = useState<any>(null);
   const [users, setUsers] = useState<any[]>([]);
   const [messages, setMessages] = useState<any[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  // Fase 10 (segurança): trilha de auditoria + backups do chat.db.
+  const [audit, setAudit] = useState<any[]>([]);
+  const [auditCursor, setAuditCursor] = useState(0);
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [backups, setBackups] = useState<any[]>([]);
 
   const loadAll = () => {
     apiFetch("/api/admin/stats")
@@ -789,6 +800,102 @@ const AdminPanel = ({ onClose }: { onClose: () => void }) => {
     return () => document.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /* ------------------------ Fase 10: auditoria/backups ------------------- */
+
+  const loadSecurity = () => {
+    apiFetch("/api/audit?limit=50")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((rows) => {
+        const list = Array.isArray(rows) ? rows : [];
+        setAudit(list);
+        setAuditCursor(list.length ? list[list.length - 1].id : 0);
+      })
+      .catch(() => {});
+    apiFetch("/api/backups")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((rows) => setBackups(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
+  };
+
+  // Página seguinte da auditoria (o cursor é o id da última linha vista).
+  const loadMoreAudit = () => {
+    setAuditBusy(true);
+    apiFetch(`/api/audit?limit=50&before=${auditCursor}`)
+      .then((r) => (r.ok ? r.json() : []))
+      .then((rows) => {
+        const list = Array.isArray(rows) ? rows : [];
+        setAudit((prev) => [...prev, ...list]);
+        if (list.length) setAuditCursor(list[list.length - 1].id);
+      })
+      .catch(() => {})
+      .finally(() => setAuditBusy(false));
+  };
+
+  const createBackup = () => {
+    setBusy(true);
+    setError("");
+    apiFetch("/api/backup", { method: "POST" })
+      .then((r) => (r.ok ? r.json() : r.json().then((d: any) => Promise.reject(d))))
+      .then(() => loadSecurity())
+      .catch((d: any) => setError(d?.error || "Falha ao gerar backup"))
+      .finally(() => setBusy(false));
+  };
+
+  // Download autenticado: blob + link temporário (o fetch crú salvaria JSON/401).
+  const downloadBackup = (name: string) => {
+    setBusy(true);
+    setError("");
+    apiFetch(`/api/backups/${encodeURIComponent(name)}`)
+      .then((r) => (r.ok ? r.blob() : Promise.reject(new Error("Falha no download"))))
+      .then((blob) => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      })
+      .catch((e: any) => setError(e?.message || "Falha no download"))
+      .finally(() => setBusy(false));
+  };
+
+  // Rótulos legíveis para os eventos gravados em audit_log.
+  const auditLabel = (action: string) => {
+    const map: Record<string, string> = {
+      login: "Login",
+      register: "Conta criada",
+      login_failed: "Senha incorreta",
+      login_blocked_banned: "Login bloqueado (banido)",
+      login_2fa_pending: "Login aguardando 2FA",
+      login_2fa_failed: "Código 2FA incorreto",
+      "2fa_setup": "2FA: segredo gerado",
+      "2fa_enable": "2FA ativado",
+      "2fa_confirm_failed": "2FA: código de ativação inválido",
+      "2fa_disable": "2FA desativado",
+      "2fa_disable_failed": "2FA: código de desativação inválido",
+      session_revoke: "Sessão encerrada",
+      logout: "Sessão finalizada",
+      password_change: "Senha alterada",
+      admin_password_reset: "Senha redefinida pelo admin",
+      admin_promote: "Promovido a admin",
+      admin_demote: "Admin rebaixado",
+      user_ban: "Conta banida",
+      user_unban: "Conta reativada",
+      admin_message_delete: "Mensagem apagada (moderação)",
+      backup_create: "Backup criado",
+      backup_download: "Backup baixado",
+    };
+    return map[action] || action;
+  };
+
+  // Carrega auditoria e backups ao entrar na aba de segurança.
+  useEffect(() => {
+    if (tab === "security") loadSecurity();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
 
   const post = async (url: string, body: any) => {
     setBusy(true);
@@ -903,6 +1010,7 @@ const AdminPanel = ({ onClose }: { onClose: () => void }) => {
           {tabBtn("overview", "Visão geral", <BarChart3 size={16} />)}
           {tabBtn("users", "Usuários", <Users size={16} />)}
           {tabBtn("messages", "Mensagens", <MessageSquare size={16} />)}
+          {tabBtn("security", "Segurança", <ShieldCheck size={16} />)}
         </div>
 
         {error && (
@@ -1064,6 +1172,142 @@ const AdminPanel = ({ onClose }: { onClose: () => void }) => {
                 Nenhuma mensagem carregada.
               </div>
             )}
+          </div>
+        )}
+
+        {/* Fase 10: trilha de auditoria + backups do banco. */}
+        {tab === "security" && (
+          <div className="space-y-6">
+            <section>
+              <div className="flex items-center justify-between mb-2 gap-3">
+                <h2 className="text-sm font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2">
+                  <ScrollText size={16} className="text-emerald-600" />
+                  Auditoria de segurança
+                </h2>
+                <button
+                  onClick={loadSecurity}
+                  title="Atualizar"
+                  className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-300"
+                >
+                  <RefreshCw size={15} />
+                </button>
+              </div>
+              <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left text-xs text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
+                      <th className="p-3">Quando</th>
+                      <th className="p-3">Quem</th>
+                      <th className="p-3">Evento</th>
+                      <th className="p-3">Alvo</th>
+                      <th className="p-3">IP</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {audit.map((a) => (
+                      <tr
+                        key={a.id}
+                        className="border-b border-gray-50 dark:border-gray-700/60 last:border-0"
+                      >
+                        <td className="p-3 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                          {formatSP(a.createdAt, "dd/MM/yy HH:mm")}
+                        </td>
+                        <td className="p-3 font-medium text-gray-800 dark:text-gray-100">
+                          {a.actor || "—"}
+                        </td>
+                        <td className="p-3">
+                          <span
+                            className={cn(
+                              "px-2 py-0.5 rounded-full text-xs font-medium",
+                              /failed|blocked|ban|revoke|delete/.test(a.action)
+                                ? "bg-red-50 text-red-600 dark:bg-red-950 dark:text-red-400"
+                                : "bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400",
+                            )}
+                          >
+                            {auditLabel(a.action)}
+                          </span>
+                        </td>
+                        <td className="p-3 text-xs text-gray-600 dark:text-gray-300">
+                          {a.target || "—"}
+                          {a.detail ? <span className="text-gray-400"> · {a.detail}</span> : null}
+                        </td>
+                        <td className="p-3 text-xs text-gray-400 whitespace-nowrap">
+                          {a.ip || "—"}
+                        </td>
+                      </tr>
+                    ))}
+                    {audit.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="p-6 text-center text-gray-400 text-sm">
+                          Nenhum evento registrado.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              {audit.length > 0 && auditCursor > 0 && (
+                <button
+                  onClick={loadMoreAudit}
+                  disabled={auditBusy}
+                  className="mt-2 w-full border border-gray-200 dark:border-gray-700 rounded-xl py-2 text-xs font-semibold text-gray-500 dark:text-gray-400 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors disabled:opacity-50"
+                >
+                  {auditBusy ? "Carregando…" : "Carregar mais"}
+                </button>
+              )}
+            </section>
+
+            <section>
+              <div className="flex items-center justify-between mb-2 gap-3">
+                <h2 className="text-sm font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2">
+                  <Database size={16} className="text-emerald-600" />
+                  Backups do banco
+                </h2>
+                <button
+                  onClick={createBackup}
+                  disabled={busy}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 transition-colors disabled:opacity-50"
+                >
+                  <Plus size={14} />
+                  Gerar backup agora
+                </button>
+              </div>
+              <p className="text-xs text-gray-400 dark:text-gray-500 mb-2">
+                Cópia consistente do <code>chat.db</code> (mesmo com o chat em uso). Os 7 backups
+                mais recentes são mantidos.
+              </p>
+              <div className="space-y-2">
+                {backups.map((b) => (
+                  <div
+                    key={b.name}
+                    className="flex items-center gap-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-3"
+                  >
+                    <FileText size={16} className="text-gray-400 shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-medium text-gray-800 dark:text-gray-100 truncate">
+                        {b.name}
+                      </p>
+                      <p className="text-xs text-gray-400">
+                        {formatBytes(b.size || 0)} · {formatSP(b.createdAt, "dd/MM/yy HH:mm")}
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => downloadBackup(b.name)}
+                      disabled={busy}
+                      title="Baixar backup"
+                      className="p-2 rounded-full hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-300 disabled:opacity-50"
+                    >
+                      <Download size={16} />
+                    </button>
+                  </div>
+                ))}
+                {backups.length === 0 && (
+                  <div className="text-center text-gray-400 text-sm py-6 bg-white/60 dark:bg-gray-800/60 border border-dashed border-gray-200 dark:border-gray-700 rounded-xl">
+                    Nenhum backup gerado ainda.
+                  </div>
+                )}
+              </div>
+            </section>
           </div>
         )}
       </div>
@@ -5778,6 +6022,119 @@ const UserProfileModal = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const coverInputRef = useRef<HTMLInputElement>(null);
 
+  // --- Fase 10: segurança (2FA + dispositivos conectados) ------------------
+  const [sessions, setSessions] = useState<any[]>([]);
+  const [twoFA, setTwoFA] = useState(!!currentUser?.twoFactorEnabled);
+  // "idle" = desativado/ocioso · "setup" = segredo gerado, aguardando o código.
+  const [tfaStep, setTfaStep] = useState<"idle" | "setup">("idle");
+  const [tfaSecret, setTfaSecret] = useState("");
+  const [tfaOtpauth, setTfaOtpauth] = useState("");
+  const [tfaCode, setTfaCode] = useState("");
+  const [tfaBusy, setTfaBusy] = useState(false);
+  const [tfaMsg, setTfaMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [sessBusy, setSessBusy] = useState(false);
+
+  const loadSessions = () => {
+    apiFetch("/api/sessions")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((rows) => setSessions(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
+  };
+
+  // Encerra uma sessão remota: o servidor derruba o JWT dela e o socket WS.
+  const revokeSession = async (id: string) => {
+    if (!window.confirm("Encerrar esta sessão? O dispositivo precisará entrar novamente.")) return;
+    setSessBusy(true);
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) loadSessions();
+    } catch {
+      setTfaMsg({ ok: false, text: "Falha ao encerrar a sessão." });
+    } finally {
+      setSessBusy(false);
+    }
+  };
+
+  const start2FA = async () => {
+    setTfaBusy(true);
+    setTfaMsg(null);
+    try {
+      const res = await apiFetch("/api/2fa/setup", { method: "POST" });
+      const data = await res.json().catch(() => ({}) as any);
+      if (!res.ok) throw new Error(data.error || "Falha ao iniciar a ativação");
+      setTfaSecret(data.secret || "");
+      setTfaOtpauth(data.otpauth || "");
+      setTfaCode("");
+      setTfaStep("setup");
+    } catch (err: any) {
+      setTfaMsg({ ok: false, text: err?.message || "Falha de conexão" });
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const syncTwoFA = (enabled: boolean) => {
+    setTwoFA(enabled);
+    setTfaStep("idle");
+    setTfaCode("");
+    setTfaSecret("");
+    setTfaOtpauth("");
+    if (currentUser) onUpdate({ ...currentUser, twoFactorEnabled: enabled });
+  };
+
+  const confirm2FA = async () => {
+    if (tfaCode.length !== 6 || tfaBusy) return;
+    setTfaBusy(true);
+    setTfaMsg(null);
+    try {
+      const res = await apiFetch("/api/2fa/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: tfaCode }),
+      });
+      const data = await res.json().catch(() => ({}) as any);
+      if (!res.ok) throw new Error(data.error || "Código inválido");
+      syncTwoFA(true);
+      setTfaMsg({ ok: true, text: "Verificação em duas etapas ativada." });
+    } catch (err: any) {
+      setTfaMsg({ ok: false, text: err?.message || "Falha de conexão" });
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const disable2FA = async () => {
+    if (tfaCode.length !== 6 || tfaBusy) return;
+    setTfaBusy(true);
+    setTfaMsg(null);
+    try {
+      const res = await apiFetch("/api/2fa/disable", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: tfaCode }),
+      });
+      const data = await res.json().catch(() => ({}) as any);
+      if (!res.ok) throw new Error(data.error || "Código inválido");
+      syncTwoFA(false);
+      setTfaMsg({ ok: true, text: "Verificação em duas etapas desativada." });
+    } catch (err: any) {
+      setTfaMsg({ ok: false, text: err?.message || "Falha de conexão" });
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const copySecret = async () => {
+    try {
+      await navigator.clipboard.writeText(tfaSecret);
+      setTfaMsg({ ok: true, text: "Chave copiada para a área de transferência." });
+    } catch {
+      setTfaMsg({ ok: false, text: "Não foi possível copiar. Selecione a chave e copie." });
+    }
+  };
+
   // --- Fase 11: centro de permissões (navegador) ----------------------------
   const [permStatus, setPermStatus] = useState<Record<string, string>>({
     camera: "…",
@@ -5862,6 +6219,21 @@ const UserProfileModal = ({
       setPwMessage(null);
     }
   }, [isOpen, currentUser]);
+
+  // Só na abertura do modal: lê a situação do 2FA e a lista de dispositivos.
+  // Depende só de isOpen para não apagar as mensagens de sucesso/erro que a
+  // própria ativação do 2FA acaba de gerar (onUpdate muda currentUser).
+  useEffect(() => {
+    if (!isOpen) return;
+    setTwoFA(!!currentUser?.twoFactorEnabled);
+    setTfaStep("idle");
+    setTfaCode("");
+    setTfaSecret("");
+    setTfaOtpauth("");
+    setTfaMsg(null);
+    loadSessions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
   const handleFileUpload = (
     e: React.ChangeEvent<HTMLInputElement>,
@@ -6251,6 +6623,210 @@ const UserProfileModal = ({
               {pwBusy ? "Alterando..." : "Alterar senha"}
             </button>
           </form>
+
+          {/* Fase 10: verificação em duas etapas (TOTP) */}
+          <div className="px-4 pb-4 space-y-3">
+            <div className="rounded-xl border border-gray-100 dark:border-gray-700 p-3 space-y-2">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-gray-700 dark:text-gray-200 flex items-center gap-1.5">
+                    <ShieldCheck size={15} className="text-emerald-600" />
+                    Verificação em duas etapas
+                  </p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    {twoFA
+                      ? "Ativa: além da senha, o login pede um código de 6 dígitos."
+                      : "Pede um código do app autenticador depois da senha."}
+                  </p>
+                </div>
+                <span
+                  className={cn(
+                    "text-xs font-semibold px-2 py-0.5 rounded-full shrink-0",
+                    twoFA
+                      ? "text-emerald-600 bg-emerald-50 dark:bg-emerald-950"
+                      : "text-gray-500 bg-gray-100 dark:bg-gray-700",
+                  )}
+                >
+                  {twoFA ? "Ativa" : "Inativa"}
+                </span>
+              </div>
+
+              {!twoFA && tfaStep !== "setup" && (
+                <button
+                  type="button"
+                  onClick={() => void start2FA()}
+                  disabled={tfaBusy}
+                  className="w-full border border-emerald-500 text-emerald-600 dark:text-emerald-400 py-2 rounded-xl text-sm font-bold hover:bg-emerald-50 dark:hover:bg-emerald-950 transition-all disabled:opacity-50"
+                >
+                  {tfaBusy ? "Gerando…" : "Ativar verificação em duas etapas"}
+                </button>
+              )}
+
+              {!twoFA && tfaStep === "setup" && (
+                <div className="space-y-2">
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    1. Abra o app autenticador (Google Authenticator, Aegis, 1Password…).
+                    <br />
+                    2. Adicione uma conta manual e digite a chave abaixo.
+                    <br />
+                    3. Informe o código de 6 dígitos para confirmar.
+                  </p>
+                  <div className="flex items-center gap-2 rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-700 px-3 py-2">
+                    <QrCode size={16} className="text-gray-400 shrink-0" />
+                    <code className="flex-1 min-w-0 font-mono text-sm tracking-wider text-gray-700 dark:text-gray-200 break-all">
+                      {(tfaSecret.match(/.{1,4}/g) || []).join(" ")}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void copySecret()}
+                      title="Copiar chave"
+                      className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-500 shrink-0"
+                    >
+                      <Copy size={14} />
+                    </button>
+                  </div>
+                  {tfaOtpauth && (
+                    <a
+                      href={tfaOtpauth}
+                      className="inline-flex items-center gap-1 text-xs text-emerald-600 hover:underline"
+                    >
+                      <Link2 size={12} />
+                      Abrir direto no app autenticador
+                    </a>
+                  )}
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      value={tfaCode}
+                      onChange={(e) => setTfaCode(e.target.value.replace(/\D/g, ""))}
+                      className="flex-1 min-w-0 border border-gray-200 dark:border-gray-600 rounded-xl px-3 py-2 text-center tracking-[0.4em] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
+                      placeholder="000000"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void confirm2FA()}
+                      disabled={tfaBusy || tfaCode.length !== 6}
+                      className="px-4 rounded-xl bg-emerald-500 text-white text-sm font-bold hover:bg-emerald-600 transition-all disabled:opacity-50"
+                    >
+                      {tfaBusy ? "…" : "Confirmar"}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTfaStep("idle");
+                      setTfaCode("");
+                      setTfaSecret("");
+                      setTfaOtpauth("");
+                      setTfaMsg(null);
+                    }}
+                    className="text-xs text-gray-500 hover:text-gray-700 transition-colors dark:text-gray-400 dark:hover:text-gray-200"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              )}
+
+              {twoFA && (
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    value={tfaCode}
+                    onChange={(e) => setTfaCode(e.target.value.replace(/\D/g, ""))}
+                    className="flex-1 min-w-0 border border-gray-200 dark:border-gray-600 rounded-xl px-3 py-2 text-center tracking-[0.4em] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
+                    placeholder="000000"
+                    aria-label="Código de verificação"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void disable2FA()}
+                    disabled={tfaBusy || tfaCode.length !== 6}
+                    className="px-4 rounded-xl border border-red-300 text-red-600 text-sm font-bold hover:bg-red-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-950 transition-all disabled:opacity-50"
+                  >
+                    {tfaBusy ? "…" : "Desativar"}
+                  </button>
+                </div>
+              )}
+
+              {tfaMsg && (
+                <p className={cn("text-xs", tfaMsg.ok ? "text-emerald-600" : "text-red-500")}>
+                  {tfaMsg.text}
+                </p>
+              )}
+            </div>
+
+            {/* Dispositivos conectados */}
+            <div className="rounded-xl border border-gray-100 dark:border-gray-700 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-sm font-semibold text-gray-700 dark:text-gray-200 flex items-center gap-1.5">
+                  <Smartphone size={15} className="text-emerald-600" />
+                  Dispositivos conectados
+                </p>
+                <button
+                  type="button"
+                  onClick={loadSessions}
+                  title="Atualizar lista"
+                  className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-500"
+                >
+                  <RefreshCw size={14} />
+                </button>
+              </div>
+              <div className="space-y-2">
+                {sessions.map((s) => (
+                  <div
+                    key={s.id}
+                    className="flex items-center gap-3 rounded-lg bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-700 px-3 py-2"
+                  >
+                    <Smartphone size={16} className="text-gray-400 shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-medium text-gray-700 dark:text-gray-200 truncate">
+                        {s.device}
+                        {s.current && (
+                          <span className="ml-1.5 text-emerald-600 font-semibold">
+                            · este dispositivo
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-[11px] text-gray-400 truncate">
+                        {s.ip ? `${s.ip} · ` : ""}
+                        {s.lastSeenAt ? `visto ${formatSP(s.lastSeenAt, "dd/MM HH:mm")}` : "—"}
+                      </p>
+                    </div>
+                    {s.current ? (
+                      <span className="text-[11px] text-emerald-600 font-semibold shrink-0">
+                        Ativa
+                      </span>
+                    ) : s.revoked ? (
+                      <span className="text-[11px] text-gray-400 shrink-0">Encerrada</span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void revokeSession(s.id)}
+                        disabled={sessBusy}
+                        className="text-xs font-semibold text-red-500 hover:text-red-600 shrink-0 disabled:opacity-50"
+                      >
+                        Encerrar
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {sessions.length === 0 && (
+                  <p className="text-xs text-gray-400 text-center py-2">
+                    Nenhuma sessão registrada.
+                  </p>
+                )}
+              </div>
+              <p className="text-xs text-gray-400 dark:text-gray-500">
+                Alterar a senha encerra automaticamente as outras sessões.
+              </p>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -6540,6 +7116,9 @@ export default function App() {
   const [authPassword, setAuthPassword] = useState("");
   const [authPhone, setAuthPhone] = useState("");
   const [authError, setAuthError] = useState("");
+  // Fase 10 (2FA): token de curta duração pendente do código do autenticador.
+  const [pending2FA, setPending2FA] = useState<string | null>(null);
+  const [authCode, setAuthCode] = useState("");
 
   const [chats, setChats] = useState<Chat[]>([]);
   const chatsRef = useRef<Chat[]>([]);
@@ -6753,10 +7332,40 @@ export default function App() {
       .catch(() => {});
   }, [currentUser?.username]);
 
+  const finishLogin = (data: { token: string; user: any }) => {
+    localStorage.setItem("chat_user", JSON.stringify(data.user));
+    localStorage.setItem("chat_token", data.token);
+    setCurrentUser(data.user);
+    setPending2FA(null);
+    setAuthCode("");
+    // Ask for notification permission right after the login gesture.
+    if (notifPrefs.enabled) {
+      void requestNotificationPermission();
+      // Android (InstantBR): cria canais e pede permissão de notificação.
+      if (isNative()) void initNativeNotifications();
+    }
+  };
+
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
     try {
+      // Fase 10 (2FA): segunda etapa — troca o token pendente pelo código.
+      if (pending2FA) {
+        const res = await fetch("/api/2fa/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: pending2FA, code: authCode }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          finishLogin(data);
+        } else {
+          setAuthError(data.error || "Código inválido");
+        }
+        return;
+      }
+
       const res = await fetch(`/api/${isLogin ? "login" : "register"}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -6769,15 +7378,14 @@ export default function App() {
       });
       const data = await res.json();
       if (res.ok) {
-        localStorage.setItem("chat_user", JSON.stringify(data.user));
-        localStorage.setItem("chat_token", data.token);
-        setCurrentUser(data.user);
-        // Ask for notification permission right after the login gesture.
-        if (notifPrefs.enabled) {
-          void requestNotificationPermission();
-          // Android (InstantBR): cria canais e pede permissão de notificação.
-          if (isNative()) void initNativeNotifications();
+        // 2FA ativo: o servidor devolve só o token de verificação.
+        if (data.requires2FA) {
+          setPending2FA(data.twoFactorToken);
+          setAuthCode("");
+          setAuthError("");
+          return;
         }
+        finishLogin(data);
       } else {
         setAuthError(data.error);
       }
@@ -6788,6 +7396,15 @@ export default function App() {
 
   const handleLogout = () => {
     endCall(false);
+    // Revoga a sessão no servidor (best-effort, fetch puro: um 401 aqui não
+    // deve acionar o redirect global do apiFetch, já que estamos saindo).
+    const token = localStorage.getItem("chat_token");
+    if (token) {
+      void fetch("/api/logout", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
     localStorage.removeItem("chat_user");
     localStorage.removeItem("chat_token");
     setCurrentUser(null);
@@ -8577,32 +9194,59 @@ export default function App() {
                 {authError}
               </div>
             )}
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
-                Usuário
-              </label>
-              <input
-                type="text"
-                value={authUsername}
-                onChange={(e) => setAuthUsername(e.target.value)}
-                className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
-                placeholder="Digite seu usuário"
-                required
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
-                Senha
-              </label>
-              <input
-                type="password"
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
-                placeholder="Digite sua senha"
-                required
-              />
-            </div>
+            {!pending2FA && (
+              <>
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
+                    Usuário
+                  </label>
+                  <input
+                    type="text"
+                    value={authUsername}
+                    onChange={(e) => setAuthUsername(e.target.value)}
+                    className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
+                    placeholder="Digite seu usuário"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
+                    Senha
+                  </label>
+                  <input
+                    type="password"
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
+                    placeholder="Digite sua senha"
+                    required
+                  />
+                </div>
+              </>
+            )}
+            {/* Fase 10 (2FA): etapa do código do autenticador. */}
+            {pending2FA && (
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
+                  Código de verificação (2FA)
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={authCode}
+                  onChange={(e) => setAuthCode(e.target.value.replace(/\D/g, ""))}
+                  className="w-full border border-gray-200 rounded-xl px-4 py-3 text-center tracking-[0.4em] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100"
+                  placeholder="000000"
+                  required
+                  autoFocus
+                />
+                <p className="text-xs text-gray-400 mt-1">
+                  Abra o app autenticador e digite o código de 6 dígitos.
+                </p>
+              </div>
+            )}
             {!isLogin && (
               <div>
                 <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
@@ -8624,8 +9268,21 @@ export default function App() {
               type="submit"
               className="w-full bg-emerald-500 text-white py-3 rounded-xl font-bold hover:bg-emerald-600 active:scale-[0.98] transition-all shadow-md shadow-emerald-200"
             >
-              {isLogin ? "Entrar" : "Criar Conta"}
+              {pending2FA ? "Verificar código" : isLogin ? "Entrar" : "Criar Conta"}
             </button>
+            {pending2FA && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPending2FA(null);
+                  setAuthCode("");
+                  setAuthError("");
+                }}
+                className="w-full text-sm text-gray-500 hover:text-gray-700 transition-colors dark:text-gray-400 dark:hover:text-gray-200"
+              >
+                Usar outra conta
+              </button>
+            )}
           </form>
 
           <div className="mt-8 text-center">

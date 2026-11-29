@@ -1,4 +1,5 @@
 // End-to-end test for the group management API.
+import { createHmac } from "node:crypto";
 const BASE = process.env.BASE_URL || "http://127.0.0.1:80";
 let failures = 0;
 
@@ -1054,6 +1055,177 @@ const main = async () => {
     check("F9: documentos", false, err.message);
   }
 
+  /* ---------------- Fase 10: sessões por dispositivo + 2FA ---------------- */
+  try {
+    // TOTP (RFC 6238) reimplementado aqui para validar o caminho do servidor.
+    const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const b32decode = (s) => {
+      const clean = String(s)
+        .toUpperCase()
+        .replace(/[^A-Z2-7]/g, "");
+      let bits = 0;
+      let value = 0;
+      const out = [];
+      for (const ch of clean) {
+        value = (value << 5) | B32.indexOf(ch);
+        bits += 5;
+        if (bits >= 8) {
+          out.push((value >>> (bits - 8)) & 255);
+          bits -= 8;
+        }
+      }
+      return Buffer.from(out);
+    };
+    const totpKey = (key, counter) => {
+      const buf = Buffer.alloc(8);
+      buf.writeBigUInt64BE(BigInt(counter));
+      const hmac = createHmac("sha1", key).update(buf).digest();
+      const off = hmac[hmac.length - 1] & 0x0f;
+      const bin =
+        ((hmac[off] & 0x7f) << 24) | (hmac[off + 1] << 16) | (hmac[off + 2] << 8) | hmac[off + 3];
+      return String(bin % 1000000).padStart(6, "0");
+    };
+    const slot = () => Math.floor(Date.now() / 30000);
+    const goodCode = (secret) => totpKey(b32decode(secret), slot());
+    // Código de outra chave: garantidamente inválido (só colidiria ~2x em 10^6).
+    const badCode = () => totpKey(Buffer.alloc(20, 7), slot());
+
+    // --- sessões por dispositivo ------------------------------------------
+    const ses = await req("/api/sessions", { token: tokens[guest] });
+    check(
+      "F10: lista de sessões é um array com a atual",
+      ses.status === 200 && Array.isArray(ses.data) && ses.data.some((s) => s.current),
+      JSON.stringify(ses.data && ses.data.length),
+    );
+
+    // --- ativação do 2FA ---------------------------------------------------
+    const setup = await req("/api/2fa/setup", { method: "POST", token: tokens[guest] });
+    check(
+      "F10: setup 2FA devolve segredo base32 + otpauth",
+      setup.status === 200 && /^[A-Z2-7]{32}$/.test(setup.data?.secret || ""),
+      JSON.stringify(setup.data || setup.status),
+    );
+    const secret = setup.data?.secret;
+    if (!secret) throw new Error("sem segredo TOTP");
+
+    const confirmFail = await req("/api/2fa/confirm", {
+      method: "POST",
+      token: tokens[guest],
+      body: { code: badCode() },
+    });
+    check(
+      "F10: código errado não ativa o 2FA",
+      confirmFail.status === 401,
+      String(confirmFail.status),
+    );
+
+    const confirmOk = await req("/api/2fa/confirm", {
+      method: "POST",
+      token: tokens[guest],
+      body: { code: goodCode(secret) },
+    });
+    check(
+      "F10: 2FA ativado com o código correto",
+      confirmOk.status === 200 && confirmOk.data?.success === true,
+      JSON.stringify(confirmOk.data || confirmOk.status),
+    );
+
+    // --- login com segunda etapa ------------------------------------------
+    const rel = await req("/api/login", {
+      method: "POST",
+      body: { username: guest, password: "senha-teste-123" },
+    });
+    check(
+      "F10: login com 2FA devolve requires2FA + token temporário",
+      rel.status === 200 && rel.data?.requires2FA === true && !!rel.data?.twoFactorToken,
+      JSON.stringify({
+        status: rel.status,
+        ...rel.data,
+        twoFactorToken: !!rel.data?.twoFactorToken,
+      }),
+    );
+
+    const secondFail = await req("/api/2fa/login", {
+      method: "POST",
+      body: { token: rel.data?.twoFactorToken, code: badCode() },
+    });
+    check(
+      "F10: segunda etapa rejeita código errado",
+      secondFail.status === 401,
+      String(secondFail.status),
+    );
+
+    const second = await req("/api/2fa/login", {
+      method: "POST",
+      body: { token: rel.data?.twoFactorToken, code: goodCode(secret) },
+    });
+    check(
+      "F10: segunda etapa entrega token de sessão",
+      second.status === 200 && !!second.data?.token,
+      JSON.stringify({ status: second.status, error: second.data?.error }),
+    );
+
+    // --- desativação -------------------------------------------------------
+    const dis = await req("/api/2fa/disable", {
+      method: "POST",
+      token: tokens[guest],
+      body: { code: goodCode(secret) },
+    });
+    check(
+      "F10: 2FA desativado com o código",
+      dis.status === 200 && dis.data?.success === true,
+      JSON.stringify(dis.data || dis.status),
+    );
+    const rel2 = await req("/api/login", {
+      method: "POST",
+      body: { username: guest, password: "senha-teste-123" },
+    });
+    check(
+      "F10: sem 2FA o login volta a entregar token direto",
+      rel2.status === 200 && !!rel2.data?.token && !rel2.data?.requires2FA,
+      JSON.stringify({ status: rel2.status, requires2FA: rel2.data?.requires2FA }),
+    );
+
+    // --- auditoria + permissões -------------------------------------------
+    const auditAsUser = await req("/api/audit", { token: tokens[guest] });
+    check(
+      "F10: /api/audit exige papel admin",
+      auditAsUser.status === 403,
+      String(auditAsUser.status),
+    );
+    const backupAsUser = await req("/api/backups", { token: tokens[guest] });
+    check(
+      "F10: /api/backups exige papel admin",
+      backupAsUser.status === 403,
+      String(backupAsUser.status),
+    );
+
+    // O host não-admin não consegue promover a si mesmo (antes do logout,
+    // senão o token já estaria revogado e o teste mediria 401 em vez de 403).
+    const selfPromote = await req(`/api/admin/users/${guest}/role`, {
+      method: "POST",
+      token: tokens[guest],
+      body: { admin: true },
+    });
+    check(
+      "F10: usuário comum não promove a admin",
+      selfPromote.status === 403,
+      String(selfPromote.status),
+    );
+
+    // --- logout revoga a sessão -------------------------------------------
+    const out = await req("/api/logout", { method: "POST", token: tokens[guest] });
+    check(
+      "F10: logout revoga a sessão atual",
+      out.status === 200 && out.data?.success === true,
+      JSON.stringify(out.data || out.status),
+    );
+    const after = await req("/api/sessions", { token: tokens[guest] });
+    check("F10: token revogado passa a valer 401", after.status === 401, String(after.status));
+  } catch (err) {
+    check("F10: segurança (sessões/2FA)", false, err.message);
+  }
+
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
 
   // Limpa os usuários criados pela suíte: o banco fica só com contas reais.
@@ -1078,6 +1250,9 @@ const main = async () => {
     db.prepare(`DELETE FROM message_reads WHERE username IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM chat_members WHERE username IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM contacts WHERE owner IN (${inC})`).run(...testUsers);
+    // Fase 10: rastros de sessão/auditoria criados pela suíte.
+    db.prepare(`DELETE FROM sessions WHERE username IN (${inC})`).run(...testUsers);
+    db.prepare(`DELETE FROM audit_log WHERE actor IN (${inC})`).run(...testUsers);
     db.prepare(`DELETE FROM users WHERE username IN (${inC})`).run(...testUsers);
     db.close();
     console.log(`Limpeza: ${testUsers.length} usuários de teste removidos.`);

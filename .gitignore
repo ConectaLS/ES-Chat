@@ -55,3 +55,6 @@ dist-android/
 
 # Uploads de usuário (fotos/vídeos/áudios do chat)
 uploads/
+
+# Backups de banco gerados pelo admin (Fase 10)
+backups/

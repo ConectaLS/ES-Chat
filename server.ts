@@ -12,7 +12,7 @@ import fs from "fs";
 import sharp from "sharp";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHmac } from "node:crypto";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uploadDir = path.join(__dirname, "uploads");
@@ -295,8 +295,175 @@ db.exec(`
     ON quick_replies (username, shortcut);
 `);
 
+// Fase 10: sessões por dispositivo, auditoria de segurança e 2FA (TOTP).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    device TEXT,
+    ip TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    last_seen_at DATETIME,
+    revoked_at DATETIME
+  );
+  CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions (username);
+  CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor TEXT,
+    action TEXT NOT NULL,
+    target TEXT,
+    detail TEXT,
+    ip TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log (created_at DESC);
+`);
+addColumn("ALTER TABLE users ADD COLUMN totp_secret TEXT");
+addColumn("ALTER TABLE users ADD COLUMN totp_enabled INTEGER DEFAULT 0");
+
+// Housekeeping: descarta sessões mortas há mais de 60 dias (a tabela só
+// cresce; sem isto o histórico de dispositivos fica eterno).
+db.prepare(
+  `DELETE FROM sessions
+   WHERE (revoked_at IS NOT NULL AND revoked_at < ?)
+      OR (revoked_at IS NULL AND COALESCE(last_seen_at, created_at) < ?)`,
+).run(
+  new Date(Date.now() - 60 * 86_400_000).toISOString(),
+  new Date(Date.now() - 60 * 86_400_000).toISOString(),
+);
+
 // Código de convite único por grupo (link de entrada via /?join=<code>).
 const randomInvite = () => randomBytes(8).toString("hex");
+
+/* -------------------------- Fase 10: segurança -------------------------- */
+
+// Auditoria de eventos de segurança (login, 2FA, ban, backup…). Nunca lança:
+// falha de log não pode derrubar a operação principal.
+const audit = (
+  actor: string | null,
+  action: string,
+  opts: { target?: string | null; detail?: string | null; ip?: string | null } = {},
+) => {
+  try {
+    db.prepare(
+      "INSERT INTO audit_log (actor, action, target, detail, ip) VALUES (?, ?, ?, ?, ?)",
+    ).run(actor, action, opts.target || null, opts.detail || null, opts.ip || null);
+  } catch (err) {
+    console.error("audit error:", err);
+  }
+};
+
+const clientIp = (req: express.Request): string => {
+  const fwd = String(req.headers["x-forwarded-for"] || "")
+    .split(",")[0]
+    .trim();
+  return fwd || req.socket.remoteAddress || "";
+};
+
+const deviceLabel = (req: express.Request): string => {
+  const ua = String(req.headers["user-agent"] || "").slice(0, 120);
+  if (!ua) return "desconhecido";
+  if (/Mobile|Android|iPhone/i.test(ua)) return `Mobile · ${ua.slice(0, 60)}`;
+  return `Web · ${ua.slice(0, 80)}`;
+};
+
+// Cria a linha de sessão e devolve o `sid` embutido no JWT: revogar a
+// sessão invalida o token mesmo com os 30 dias de validade restantes.
+const createSession = (username: string, req: express.Request): string => {
+  const sid = randomBytes(16).toString("hex");
+  db.prepare(
+    "INSERT INTO sessions (id, username, device, ip, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+  ).run(sid, username, deviceLabel(req), clientIp(req), nowIso());
+  return sid;
+};
+
+// Token de acesso: inclui `sid` quando há sessão. Tokens antigos (sem sid)
+// continuam válidos — só não aparecem na lista de dispositivos.
+const signToken = (user: { id: string; username: string; avatar?: string }, sid?: string) =>
+  jwt.sign(
+    { id: user.id, username: user.username, avatar: user.avatar, ...(sid ? { sid } : {}) },
+    JWT_SECRET,
+    {
+      expiresIn: "30d",
+    },
+  );
+
+const isSessionRevoked = (sid?: string): boolean => {
+  if (!sid) return false;
+  const row = db.prepare("SELECT revoked_at FROM sessions WHERE id = ?").get(sid) as any;
+  // Sessão desconhecida (sid não nosso) também é tratada como revogada:
+  // um token forjado com sid aleatório não passa na checagem.
+  return !row || !!row.revoked_at;
+};
+
+// TOTP (RFC 6238, SHA-1, 6 dígitos) implementado com node:crypto — sem
+// dependência extra. O segredo é base32 (padrão dos apps autenticadores).
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+const base32Encode = (buf: Buffer): string => {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += B32[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+};
+
+const base32Decode = (s: string): Buffer => {
+  const clean = s.toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of clean) {
+    value = (value << 5) | B32.indexOf(ch);
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+};
+
+const totpCode = (secretB32: string, counter: number): string => {
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(BigInt(counter));
+  const hmac = createHmac("sha1", base32Decode(secretB32)).update(buf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const bin =
+    ((hmac[offset] & 0x7f) << 24) |
+    (hmac[offset + 1] << 16) |
+    (hmac[offset + 2] << 8) |
+    hmac[offset + 3];
+  return String(bin % 1_000_000).padStart(6, "0");
+};
+
+// Aceita a janela atual ±1 passo de 30s (desvio de relógio do autenticador).
+const totpVerify = (secretB32: string, code: string): boolean => {
+  const clean = String(code || "").replace(/\D/g, "");
+  if (clean.length !== 6) return false;
+  const counter = Math.floor(Date.now() / 30_000);
+  for (let c = counter - 1; c <= counter + 1; c++) {
+    const expected = totpCode(secretB32, c);
+    // Comparação em tempo constante (não é segredo de alto valor, mas é grátis).
+    if (expected.length === clean.length && timingSafeEqualStr(expected, clean)) return true;
+  }
+  return false;
+};
+
+const timingSafeEqualStr = (a: string, b: string): boolean => {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+};
 
 // A conta dona do projeto é sempre administradora do painel.
 db.prepare("UPDATE users SET role = 'admin' WHERE username = 'admin'").run();
@@ -586,9 +753,14 @@ const requireAuth: express.RequestHandler = (req, res, next) => {
   }
   try {
     const payload = jwt.verify(token, JWT_SECRET) as any;
+    // Fase 10: token com `sid` de sessão revogada (ou desconhecida) é rejeitado.
+    if (isSessionRevoked(payload.sid)) {
+      res.status(401).json({ error: "Sessão encerrada. Entre novamente." });
+      return;
+    }
     const user = db
       .prepare(
-        "SELECT id, username, avatar, bio, dob, phone, cover, hide_last_seen, hide_online, is_online, last_seen, role, banned FROM users WHERE username = ?",
+        "SELECT id, username, avatar, bio, dob, phone, cover, hide_last_seen, hide_online, is_online, last_seen, role, banned, totp_enabled FROM users WHERE username = ?",
       )
       .get(payload.username) as any;
     if (!user) throw new Error("User not found");
@@ -596,7 +768,15 @@ const requireAuth: express.RequestHandler = (req, res, next) => {
       res.status(401).json({ error: "Conta suspensa" });
       return;
     }
+    // Heartbeat barato da sessão: só grava se o último visto é antigo.
+    if (payload.sid) {
+      db.prepare(
+        `UPDATE sessions SET last_seen_at = ?
+         WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at < ?)`,
+      ).run(nowIso(), payload.sid, new Date(Date.now() - 60_000).toISOString());
+    }
     (req as any).user = user;
+    (req as any).tokenPayload = payload;
     next();
   } catch {
     res.status(401).json({ error: "Sessão inválida" });
@@ -902,8 +1082,10 @@ async function startServer() {
       // Novo usuário entra no chat IA também (membership é por chat_members).
       ensureAiChat();
 
-      const token = jwt.sign({ id, username, avatar }, JWT_SECRET, { expiresIn: "30d" });
+      const sid = createSession(username, req);
+      const token = signToken({ id, username, avatar }, sid);
       const user = { id, username, avatar, bio: "" };
+      audit(username, "register", { ip: clientIp(req) });
 
       broadcastAll({ type: "new_user", payload: user });
 
@@ -935,17 +1117,28 @@ async function startServer() {
     const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username) as any;
 
     if (!user || !bcrypt.compareSync(password, user.password)) {
+      audit(username || null, "login_failed", { ip: clientIp(req) });
       return res.status(401).json({ error: "Usuário ou senha inválidos" });
     }
     if (user.banned) {
+      audit(username, "login_blocked_banned", { ip: clientIp(req) });
       return res.status(403).json({ error: "Conta suspensa. Contate o administrador." });
     }
 
-    const token = jwt.sign(
-      { id: user.id, username: user.username, avatar: user.avatar },
-      JWT_SECRET,
-      { expiresIn: "30d" },
-    );
+    // Fase 10: 2FA ativo → emite um token de curta duração só para a etapa
+    // do código; a sessão real só nasce em POST /api/2fa/login.
+    if (user.totp_enabled) {
+      const twoFactorToken = jwt.sign({ username: user.username, purpose: "2fa" }, JWT_SECRET, {
+        expiresIn: "10m",
+      });
+      audit(username, "login_2fa_pending", { ip: clientIp(req) });
+      res.json({ requires2FA: true, twoFactorToken });
+      return;
+    }
+
+    const sid = createSession(user.username, req);
+    const token = signToken({ id: user.id, username: user.username, avatar: user.avatar }, sid);
+    audit(user.username, "login", { ip: clientIp(req) });
     res.json({
       token,
       user: {
@@ -960,8 +1153,164 @@ async function startServer() {
     });
   });
 
+  // Segunda etapa do login quando o 2FA está ativo: troca o token de curta
+  // duração (purpose "2fa") por uma sessão de verdade. Fica ANTES do
+  // requireAuth: nesta etapa o usuário ainda não tem sessão nenhuma.
+  app.post("/api/2fa/login", rateLimit(60_000, 15, "2fa-login"), (req, res) => {
+    const token = String(req.body?.token || "");
+    const code = String(req.body?.code || "");
+    let payload: any;
+    try {
+      payload = jwt.verify(token, JWT_SECRET);
+    } catch {
+      return res.status(401).json({ error: "Sessão de verificação expirada. Entre novamente." });
+    }
+    if (payload.purpose !== "2fa") {
+      return res.status(401).json({ error: "Token de verificação inválido" });
+    }
+    const user = db.prepare("SELECT * FROM users WHERE username = ?").get(payload.username) as any;
+    if (!user || !user.totp_enabled || !user.totp_secret) {
+      return res.status(401).json({ error: "2FA não configurado" });
+    }
+    if (user.banned) {
+      return res.status(403).json({ error: "Conta suspensa. Contate o administrador." });
+    }
+    if (!totpVerify(user.totp_secret, code)) {
+      audit(user.username, "login_2fa_failed", { ip: clientIp(req) });
+      return res.status(401).json({ error: "Código inválido" });
+    }
+    const sid = createSession(user.username, req);
+    const sessionToken = signToken(
+      { id: user.id, username: user.username, avatar: user.avatar },
+      sid,
+    );
+    audit(user.username, "login", { detail: "2fa", ip: clientIp(req) });
+    res.json({
+      token: sessionToken,
+      user: {
+        id: user.id,
+        username: user.username,
+        avatar: user.avatar,
+        cover: user.cover || null,
+        bio: user.bio || "",
+        dob: user.dob || null,
+        role: user.role || "user",
+      },
+    });
+  });
+
   // Every API route below requires a valid token.
   app.use("/api", requireAuth);
+
+  /* --------------------------- Fase 10: sessões -------------------------- */
+
+  app.get("/api/sessions", (req, res) => {
+    const me = getAuthUser(req).username;
+    const currentSid = (req as any).tokenPayload?.sid;
+    const rows = db
+      .prepare(
+        `SELECT id, device, ip, created_at, last_seen_at, revoked_at
+         FROM sessions WHERE username = ?
+         ORDER BY COALESCE(last_seen_at, created_at) DESC
+         LIMIT 50`,
+      )
+      .all(me) as any[];
+    res.json(
+      rows.map((r) => ({
+        id: r.id,
+        device: r.device || "desconhecido",
+        ip: r.ip || "",
+        createdAt: r.created_at,
+        lastSeenAt: r.last_seen_at,
+        current: !!currentSid && r.id === currentSid,
+        revoked: !!r.revoked_at,
+      })),
+    );
+  });
+
+  app.delete("/api/sessions/:id", (req, res) => {
+    const me = getAuthUser(req).username;
+    const id = String(req.params.id || "");
+    const row = db.prepare("SELECT username FROM sessions WHERE id = ?").get(id) as any;
+    if (!row || row.username !== me) {
+      return res.status(404).json({ error: "Sessão não encontrada" });
+    }
+    db.prepare("UPDATE sessions SET revoked_at = ? WHERE id = ?").run(nowIso(), id);
+    // Derruba os sockets abertos desta sessão (a autenticação WS guarda o sid).
+    for (const [sock] of clientMap.entries()) {
+      if ((sock as any).sid === id) sock.terminate();
+    }
+    audit(me, "session_revoke", { target: id.slice(0, 8), ip: clientIp(req) });
+    res.json({ success: true });
+  });
+
+  // Logout: revoga a sessão atual (o JWT deixa de valer na hora) e derruba
+  // os sockets dela. Sem `sid` (token legado) é no-op, só audita.
+  app.post("/api/logout", (req, res) => {
+    const me = getAuthUser(req).username;
+    const sid = (req as any).tokenPayload?.sid;
+    if (sid) {
+      db.prepare(
+        "UPDATE sessions SET revoked_at = ? WHERE id = ? AND username = ? AND revoked_at IS NULL",
+      ).run(nowIso(), sid, me);
+      for (const [sock] of clientMap.entries()) {
+        if ((sock as any).sid === sid) sock.terminate();
+      }
+    }
+    audit(me, "logout", { ip: clientIp(req) });
+    res.json({ success: true });
+  });
+
+  /* ---------------------------- Fase 10: 2FA ----------------------------- */
+
+  app.post("/api/2fa/setup", (req, res) => {
+    const me = getAuthUser(req).username;
+    const user = db.prepare("SELECT totp_enabled FROM users WHERE username = ?").get(me) as any;
+    if (user?.totp_enabled) return res.status(409).json({ error: "O 2FA já está ativo" });
+    const secret = base32Encode(randomBytes(20));
+    db.prepare("UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE username = ?").run(
+      secret,
+      me,
+    );
+    audit(me, "2fa_setup", { ip: clientIp(req) });
+    res.json({
+      secret,
+      otpauth: `otpauth://totp/ES-CHAT:${encodeURIComponent(me)}?secret=${secret}&issuer=ES-CHAT&algorithm=SHA1&digits=6&period=30`,
+    });
+  });
+
+  app.post("/api/2fa/confirm", (req, res) => {
+    const me = getAuthUser(req).username;
+    const code = String(req.body?.code || "");
+    const user = db
+      .prepare("SELECT totp_secret, totp_enabled FROM users WHERE username = ?")
+      .get(me) as any;
+    if (!user?.totp_secret) return res.status(400).json({ error: "Ative o 2FA primeiro" });
+    if (user.totp_enabled) return res.status(409).json({ error: "O 2FA já está ativo" });
+    if (!totpVerify(user.totp_secret, code)) {
+      audit(me, "2fa_confirm_failed", { ip: clientIp(req) });
+      return res.status(401).json({ error: "Código inválido" });
+    }
+    db.prepare("UPDATE users SET totp_enabled = 1 WHERE username = ?").run(me);
+    audit(me, "2fa_enable", { ip: clientIp(req) });
+    res.json({ success: true });
+  });
+
+  app.post("/api/2fa/disable", (req, res) => {
+    const me = getAuthUser(req).username;
+    const code = String(req.body?.code || "");
+    const user = db
+      .prepare("SELECT totp_secret, totp_enabled FROM users WHERE username = ?")
+      .get(me) as any;
+    if (!user?.totp_enabled) return res.status(409).json({ error: "O 2FA não está ativo" });
+    if (!totpVerify(user.totp_secret || "", code)) {
+      audit(me, "2fa_disable_failed", { ip: clientIp(req) });
+      return res.status(401).json({ error: "Código inválido" });
+    }
+    db.prepare("UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE username = ?").run(me);
+    audit(me, "2fa_disable", { ip: clientIp(req) });
+    res.json({ success: true });
+  });
 
   /* ------------------------------- Users --------------------------------- */
 
@@ -1307,6 +1656,14 @@ async function startServer() {
       bcrypt.hashSync(newPassword, 10),
       authUser.username,
     );
+    // Troca de senha encerra as outras sessões (mantém só a atual) e fica
+    // registrada na auditoria.
+    const currentSid = (req as any).tokenPayload?.sid;
+    db.prepare(
+      `UPDATE sessions SET revoked_at = ?
+       WHERE username = ? AND revoked_at IS NULL AND id != COALESCE(?, '')`,
+    ).run(nowIso(), authUser.username, currentSid || null);
+    audit(authUser.username, "password_change", { ip: clientIp(req) });
     res.json({ success: true });
   });
 
@@ -2337,6 +2694,7 @@ async function startServer() {
       lastSeen: user.last_seen || null,
       hideLastSeen: !!user.hide_last_seen,
       hideOnline: !!user.hide_online,
+      twoFactorEnabled: !!user.totp_enabled,
     });
   });
 
@@ -2408,6 +2766,10 @@ async function startServer() {
       makeAdmin ? "admin" : "user",
       target,
     );
+    audit(me, makeAdmin ? "admin_promote" : "admin_demote", {
+      target,
+      ip: clientIp(req),
+    });
     res.json({ success: true, role: makeAdmin ? "admin" : "user" });
   });
 
@@ -2442,6 +2804,7 @@ async function startServer() {
         },
       });
     }
+    audit(me, banned ? "user_ban" : "user_unban", { target, ip: clientIp(req) });
     res.json({ success: true, banned });
   });
 
@@ -2457,6 +2820,10 @@ async function startServer() {
       bcrypt.hashSync(password, 10),
       target,
     );
+    audit(getAuthUser(req).username, "admin_password_reset", {
+      target,
+      ip: clientIp(req),
+    });
     res.json({ success: true });
   });
 
@@ -2511,7 +2878,95 @@ async function startServer() {
       type: "delete_message",
       payload: { messageId: id, chatId: msg.chat_id, lastMessage },
     });
+    audit(getAuthUser(req).username, "admin_message_delete", {
+      target: `#${id}`,
+      detail: msg.chat_id,
+      ip: clientIp(req),
+    });
     res.json({ success: true });
+  });
+
+  /* --------------------------- Fase 10: auditoria ------------------------ */
+
+  app.get("/api/audit", requireAdmin, (req, res) => {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
+    const before = Number(req.query.before) || 0;
+    const rows = db
+      .prepare(
+        `SELECT id, actor, action, target, detail, ip, created_at
+         FROM audit_log
+         WHERE (? = 0 OR id < ?)
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(before, before, limit) as any[];
+    res.json(
+      rows.map((r) => ({
+        id: r.id,
+        actor: r.actor,
+        action: r.action,
+        target: r.target,
+        detail: r.detail,
+        ip: r.ip,
+        createdAt: r.created_at,
+      })),
+    );
+  });
+
+  /* --------------------------- Fase 10: backups -------------------------- */
+
+  const backupDir = path.join(__dirname, "backups");
+  const BACKUP_NAME = /^chat-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.db$/;
+
+  app.post("/api/backup", requireAdmin, async (req, res) => {
+    try {
+      if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+      const name = `chat-${nowIso().replace(/[:T]/g, "-").slice(0, 19)}.db`;
+      // db.backup() faz cópia consistente mesmo com WAL ativo.
+      await db.backup(path.join(backupDir, name));
+      // Mantém só os 7 backups mais recentes.
+      const files = fs
+        .readdirSync(backupDir)
+        .filter((f) => BACKUP_NAME.test(f))
+        .sort();
+      while (files.length > 7) {
+        const old = files.shift();
+        if (old) fs.unlinkSync(path.join(backupDir, old));
+      }
+      audit(getAuthUser(req).username, "backup_create", {
+        target: name,
+        ip: clientIp(req),
+      });
+      res.json({ success: true, name });
+    } catch (err) {
+      console.error("Backup error:", err);
+      res.status(500).json({ error: "Não foi possível gerar o backup" });
+    }
+  });
+
+  app.get("/api/backups", requireAdmin, (_req, res) => {
+    if (!fs.existsSync(backupDir)) return res.json([]);
+    const rows = fs
+      .readdirSync(backupDir)
+      .filter((f) => BACKUP_NAME.test(f))
+      .map((f) => {
+        const st = fs.statSync(path.join(backupDir, f));
+        return { name: f, size: st.size, createdAt: st.mtime.toISOString() };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    res.json(rows);
+  });
+
+  app.get("/api/backups/:name", requireAdmin, (req, res) => {
+    const name = String(req.params.name || "");
+    if (!BACKUP_NAME.test(name)) return res.status(400).json({ error: "Nome inválido" });
+    const file = path.join(backupDir, name);
+    if (!fs.existsSync(file)) return res.status(404).json({ error: "Backup não encontrado" });
+    audit(getAuthUser(req).username, "backup_download", {
+      target: name,
+      ip: clientIp(req),
+    });
+    res.download(file, name);
   });
 
   /* ------------------------------ WebSocket ------------------------------- */
@@ -2535,13 +2990,22 @@ async function startServer() {
         if (message.type === "user_online") {
           const token = String(message.payload?.token || "");
           let username = "";
+          let sid: string | undefined;
           try {
             const payload = jwt.verify(token, JWT_SECRET) as any;
             username = String(payload?.username || "");
+            sid = typeof payload?.sid === "string" ? payload.sid : undefined;
           } catch {
             ws.send(JSON.stringify({ type: "auth_error", payload: { error: "Sessão inválida" } }));
             return;
           }
+
+          // Fase 10: sessão revogada não mantém socket aberto.
+          if (isSessionRevoked(sid)) {
+            ws.send(JSON.stringify({ type: "auth_error", payload: { error: "Sessão encerrada" } }));
+            return;
+          }
+          (ws as any).sid = sid;
 
           const account = db
             .prepare("SELECT banned FROM users WHERE username = ?")
