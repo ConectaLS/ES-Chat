@@ -360,6 +360,34 @@ const main = async () => {
     JSON.stringify(leaveMsgGroup.data),
   );
 
+  // --- upload (otimização sharp + bloqueio de tipo) ------------------------
+  const png1x1 = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const fd = new FormData();
+  fd.append("file", new Blob([png1x1], { type: "image/png" }), "pixel.png");
+  const upRes = await fetch(`${BASE}/api/upload`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${tokens[admin]}` },
+    body: fd,
+  });
+  const upData = await upRes.json().catch(() => null);
+  check(
+    "upload png aceito e convertido para .webp",
+    upRes.status === 200 && /\.webp$/.test(upData?.url || ""),
+    JSON.stringify(upData),
+  );
+
+  const fdHtml = new FormData();
+  fdHtml.append("file", new Blob(["<h1>x</h1>"], { type: "text/html" }), "x.html");
+  const upHtml = await fetch(`${BASE}/api/upload`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${tokens[admin]}` },
+    body: fdHtml,
+  });
+  check("upload html => 400", upHtml.status === 400, String(upHtml.status));
+
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
 
   // Limpa os usuários criados pela suíte: o banco fica só com contas reais.

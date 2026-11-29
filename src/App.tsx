@@ -114,10 +114,48 @@ const apiFetch = (input: RequestInfo | URL, init?: RequestInit) => {
 
 // Renderiza o texto da mensagem destacando @menções; o resto passa pelo Markdown.
 const MENTION_REGEX = /@([A-Za-z0-9_]{3,})/g;
-const renderWithMentions = (content: string) => {
+// Envolve as ocorrências de `query` (case-insensitive) em <mark>, preservando
+// o resto do trecho. Usado pelo highlight da busca na conversa.
+const highlightSegments = (text: string, query: string): React.ReactNode[] => {
+  const out: React.ReactNode[] = [];
+  const lower = text.toLowerCase();
+  const needle = query.toLowerCase();
+  if (!needle) return [text];
+  let i = 0;
+  let n = 0;
+  while (i < text.length) {
+    const idx = lower.indexOf(needle, i);
+    if (idx === -1) {
+      out.push(text.slice(i));
+      break;
+    }
+    if (idx > i) out.push(text.slice(i, idx));
+    out.push(
+      <mark
+        key={`h${n++}`}
+        className="rounded bg-yellow-300/80 text-inherit px-0.5 dark:bg-yellow-500/40"
+      >
+        {text.slice(idx, idx + needle.length)}
+      </mark>,
+    );
+    i = idx + needle.length;
+  }
+  return out;
+};
+
+const renderWithMentions = (content: string, highlightQuery?: string) => {
+  const plain = (text: string, key: string) => {
+    // Trecho sem menção: se contém o termo buscado, renderiza com <mark>;
+    // caso contrário segue passando pelo Markdown (formatação intacta).
+    if (highlightQuery && text.toLowerCase().includes(highlightQuery.toLowerCase())) {
+      return <span key={key}>{highlightSegments(text, highlightQuery)}</span>;
+    }
+    return <Markdown key={key}>{text}</Markdown>;
+  };
+
   if (!content || !MENTION_REGEX.test(content)) {
     MENTION_REGEX.lastIndex = 0;
-    return <Markdown>{content}</Markdown>;
+    return plain(content || "", "full");
   }
   MENTION_REGEX.lastIndex = 0;
   const parts: React.ReactNode[] = [];
@@ -125,9 +163,7 @@ const renderWithMentions = (content: string) => {
   let match: RegExpExecArray | null;
   while ((match = MENTION_REGEX.exec(content)) !== null) {
     if (match.index > lastIndex) {
-      parts.push(
-        <Markdown key={`t${lastIndex}`}>{content.slice(lastIndex, match.index)}</Markdown>,
-      );
+      parts.push(plain(content.slice(lastIndex, match.index), `t${lastIndex}`));
     }
     parts.push(
       <span
@@ -140,7 +176,7 @@ const renderWithMentions = (content: string) => {
     lastIndex = match.index + match[0].length;
   }
   if (lastIndex < content.length) {
-    parts.push(<Markdown key={`t${lastIndex}`}>{content.slice(lastIndex)}</Markdown>);
+    parts.push(plain(content.slice(lastIndex), `t${lastIndex}`));
   }
   return <>{parts}</>;
 };
@@ -2197,6 +2233,42 @@ const ChatWindow = ({
                     </button>
                     <button
                       onClick={() => {
+                        setIsDropdownOpen(false);
+                        const header = `Conversa: ${chat?.name || "conversa"}\nExportado em ${formatSP(new Date(), "dd/MM/yyyy HH:mm")}\n\n`;
+                        const body = messages
+                          .map((m) => {
+                            const when = formatSP(m.timestamp, "dd/MM/yyyy HH:mm");
+                            const text = m.isDeleted
+                              ? "[mensagem apagada]"
+                              : m.type === "text"
+                                ? m.content
+                                : m.type === "image"
+                                  ? `[foto] ${m.mediaUrl || ""}`
+                                  : m.type === "video"
+                                    ? `[vídeo] ${m.mediaUrl || ""}`
+                                    : m.type === "audio"
+                                      ? `[áudio] ${m.mediaUrl || ""}`
+                                      : m.type === "location"
+                                        ? `[localização] ${m.content}`
+                                        : m.content || "";
+                            return `[${when}] ${m.sender}: ${text}`;
+                          })
+                          .join("\n");
+                        const blob = new Blob([header + body], {
+                          type: "text/plain;charset=utf-8",
+                        });
+                        const a = document.createElement("a");
+                        a.href = URL.createObjectURL(blob);
+                        a.download = `conversa-${(chat?.name || "export").replace(/[^\w-]+/g, "_")}-${Date.now()}.txt`;
+                        a.click();
+                        URL.revokeObjectURL(a.href);
+                      }}
+                      className="w-full text-left px-4 py-2 hover:bg-gray-50 text-sm text-gray-700"
+                    >
+                      Exportar conversa (.txt)
+                    </button>
+                    <button
+                      onClick={() => {
                         if (window.confirm("Tem certeza que deseja limpar esta conversa?")) {
                           onClearChat();
                           setIsDropdownOpen(false);
@@ -2607,7 +2679,12 @@ const ChatWindow = ({
                         )}
                       </div>
                     ) : (
-                      <div className="markdown-body">{renderWithMentions(msg.content)}</div>
+                      <div className="markdown-body">
+                        {renderWithMentions(
+                          msg.content,
+                          isSearching && searchQuery ? searchQuery : undefined,
+                        )}
+                      </div>
                     )}
                     <div className="flex justify-end items-center gap-1 mt-1 select-none">
                       <span

@@ -9,6 +9,7 @@ import { fileURLToPath } from "url";
 
 import multer from "multer";
 import fs from "fs";
+import sharp from "sharp";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 
@@ -1098,10 +1099,44 @@ async function startServer() {
 
   /* ------------------------------- Uploads -------------------------------- */
 
-  app.post("/api/upload", rateLimit(60_000, 60, "upload"), upload.single("file"), (req, res) => {
-    if (!req.file) return res.status(400).json({ error: "Nenhum arquivo enviado" });
-    res.json({ url: `/uploads/${req.file.filename}` });
-  });
+  app.post(
+    "/api/upload",
+    rateLimit(60_000, 60, "upload"),
+    upload.single("file"),
+    async (req, res) => {
+      if (!req.file) return res.status(400).json({ error: "Nenhum arquivo enviado" });
+      let url = `/uploads/${req.file.filename}`;
+      try {
+        // Otimiza imagens rasterizadas: redimensiona para no máx. 1600px e
+        // regrava em WebP (muito menor). Se algo falhar, o original é mantido.
+        const mt = (req.file.mimetype || "").toLowerCase();
+        if (mt === "image/jpeg" || mt === "image/png" || mt === "image/webp") {
+          const src = req.file.path;
+          const base = src.replace(/\.[A-Za-z0-9]{1,10}$/, "");
+          const dst = `${base}.webp`;
+          const pipeline = sharp(src)
+            .rotate() // respeita EXIF de orientação
+            .resize(1600, 1600, { fit: "inside", withoutEnlargement: true })
+            .webp({ quality: 80 });
+          if (dst === src) {
+            // Já é .webp: grava em temporário e renomeia (não dá p/ ler e
+            // escrever o mesmo arquivo ao mesmo tempo).
+            const tmp = `${src}.opt`;
+            await pipeline.toFile(tmp);
+            fs.unlinkSync(src);
+            fs.renameSync(tmp, dst);
+          } else {
+            await pipeline.toFile(dst);
+            fs.unlinkSync(src);
+          }
+          url = `/uploads/${path.basename(dst)}`;
+        }
+      } catch {
+        // mantém o arquivo original
+      }
+      res.json({ url });
+    },
+  );
 
   /* -------------------------------- Chats --------------------------------- */
 
