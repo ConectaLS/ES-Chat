@@ -9,6 +9,8 @@ export interface Message {
   status?: "sent" | "delivered" | "read";
   readTimestamp?: string;
   isDeleted?: boolean;
+  editedAt?: string;
+  pinned?: boolean;
   error?: string;
   reactions?: { emoji: string; user: string }[];
   replyTo?: {
@@ -51,6 +53,17 @@ export type WSMessage =
   | { type: "user_online"; payload: { userId: string } }
   | { type: "user_status"; payload: { userId: string; isOnline: boolean; lastSeen?: string } }
   | { type: "delete_message"; payload: { messageId: number; chatId: string } }
+  | {
+      type: "edit_message";
+      payload: { messageId: number; chatId: string; content: string };
+    }
+  | {
+      type: "message_edited";
+      payload: { messageId: number; chatId: string; content: string; editedAt: string };
+    }
+  | { type: "pin_message"; payload: { messageId: number; chatId: string; pinned: boolean } }
+  | { type: "message_pinned"; payload: { messageId: number; chatId: string; pinned: boolean } }
+  | { type: "message_mentioned"; payload: { chatId: string; messageId: number; by: string } }
   | {
       type: "group_updated";
       payload: { chatId: string; name?: string; members?: GroupMember[]; memberCount?: number };

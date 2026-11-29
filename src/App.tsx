@@ -44,6 +44,9 @@ import {
   KeyRound,
   BarChart3,
   Ban,
+  Pencil,
+  Pin,
+  PinOff,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Message, Chat, GroupMember } from "./types";
@@ -107,6 +110,39 @@ const apiFetch = (input: RequestInfo | URL, init?: RequestInit) => {
     }
     return response;
   });
+};
+
+// Renderiza o texto da mensagem destacando @menções; o resto passa pelo Markdown.
+const MENTION_REGEX = /@([A-Za-z0-9_]{3,})/g;
+const renderWithMentions = (content: string) => {
+  if (!content || !MENTION_REGEX.test(content)) {
+    MENTION_REGEX.lastIndex = 0;
+    return <Markdown>{content}</Markdown>;
+  }
+  MENTION_REGEX.lastIndex = 0;
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MENTION_REGEX.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(
+        <Markdown key={`t${lastIndex}`}>{content.slice(lastIndex, match.index)}</Markdown>,
+      );
+    }
+    parts.push(
+      <span
+        key={`m${match.index}`}
+        className="rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-0.5 font-medium"
+      >
+        {match[0]}
+      </span>,
+    );
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < content.length) {
+    parts.push(<Markdown key={`t${lastIndex}`}>{content.slice(lastIndex)}</Markdown>);
+  }
+  return <>{parts}</>;
 };
 
 // Component for the Chat List Sidebar
@@ -835,6 +871,8 @@ const ChatWindow = ({
   isTyping,
   currentUser,
   onDeleteMessage,
+  onEditMessage,
+  onPinMessage,
   onTyping,
   onReaction,
   chats,
@@ -859,6 +897,8 @@ const ChatWindow = ({
   isTyping: boolean;
   currentUser: any;
   onDeleteMessage: (id: number) => void;
+  onEditMessage: (id: number, content: string) => void;
+  onPinMessage: (id: number, pinned: boolean) => void;
   onTyping: (isTyping: boolean) => void;
   onReaction: (messageId: number, emoji: string) => void;
   chats: Chat[];
@@ -897,6 +937,12 @@ const ChatWindow = ({
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [isForwarding, setIsForwarding] = useState(false);
   const [forwardSearchQuery, setForwardSearchQuery] = useState("");
+  // Edição inline: id da mensagem em edição + rascunho do texto.
+  const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  // Menção "@": query digitada após "@" e membros do grupo para o seletor.
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionMembers, setMentionMembers] = useState<{ username: string; avatar?: string }[]>([]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
@@ -1012,6 +1058,9 @@ const ChatWindow = ({
     setShowGifPicker(false);
     setGifSearchQuery("");
     setActiveReactionMessageId(null);
+    setEditingMessageId(null);
+    setEditDraft("");
+    setMentionQuery(null);
     // Saindo da conversa a sessão Gemini Live não tem mais UI para ser
     // parada — encerra aqui para o microfone não ficar aberto.
     if (sessionRef.current) stopLiveChat();
@@ -1423,6 +1472,17 @@ const ChatWindow = ({
         textareaRef.current.setSelectionRange(start + wrapper.length, end + wrapper.length);
       }
     }, 0);
+  };
+
+  // Substitui "@parcial" no fim do texto por "@usuario " e fecha o seletor.
+  const applyMention = (username: string) => {
+    const next = input.replace(/(?:^|\s)@([A-Za-z0-9_]*)$/, (match, _q, offset) => {
+      const prefix = match.startsWith(" ") ? " " : "";
+      return `${prefix}@${username} `;
+    });
+    setInput(next);
+    setMentionQuery(null);
+    setTimeout(() => textareaRef.current?.focus(), 0);
   };
 
   const clearAttachments = () => {
@@ -2115,6 +2175,49 @@ const ChatWindow = ({
         </div>
       )}
 
+      {/* Mensagem fixada (mais recente) */}
+      {(() => {
+        const pinned = [...messages]
+          .filter((m) => m.pinned && !m.isDeleted)
+          .sort((a, b) => b.id - a.id)[0];
+        if (!pinned) return null;
+        return (
+          <div
+            className={cn(
+              "flex items-center gap-2 px-4 py-2 border-b cursor-pointer hover:brightness-95 transition-all",
+              isDarkMode
+                ? "bg-gray-800 border-gray-700 text-gray-200"
+                : "bg-emerald-50 border-emerald-100 text-gray-700",
+            )}
+            onClick={() => {
+              const el = document.getElementById(`message-${pinned.id}`);
+              if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+            }}
+            title="Ir para a mensagem fixada"
+          >
+            <Pin size={14} className="text-emerald-600 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="text-[11px] font-semibold text-emerald-600 truncate">
+                {pinned.sender}
+              </div>
+              <div className="text-xs truncate opacity-80">
+                {pinned.type === "text"
+                  ? pinned.content
+                  : pinned.type === "image"
+                    ? "📷 Foto"
+                    : pinned.type === "video"
+                      ? "📹 Vídeo"
+                      : pinned.type === "audio"
+                        ? "🎵 Áudio"
+                        : pinned.type === "location"
+                          ? "📍 Localização"
+                          : "Mídia"}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Messages Area */}
       <div
         className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar relative transition-colors duration-300"
@@ -2213,15 +2316,30 @@ const ChatWindow = ({
                     )}
                   >
                     {msg.sender === currentUser?.username && !msg.isDeleted && !isSelectionMode && (
-                      <div
-                        className="absolute -left-8 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer text-red-500 p-1.5 bg-white rounded-full shadow-md hover:bg-red-50"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDeleteMessage(msg.id);
-                        }}
-                        title="Apagar mensagem"
-                      >
-                        <Trash2 size={14} />
+                      <div className="absolute -left-8 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col gap-1">
+                        {msg.type === "text" && (
+                          <div
+                            className="cursor-pointer text-gray-500 p-1.5 bg-white rounded-full shadow-md hover:bg-gray-50"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingMessageId(msg.id);
+                              setEditDraft(msg.content);
+                            }}
+                            title="Editar mensagem"
+                          >
+                            <Pencil size={14} />
+                          </div>
+                        )}
+                        <div
+                          className="cursor-pointer text-red-500 p-1.5 bg-white rounded-full shadow-md hover:bg-red-50"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteMessage(msg.id);
+                          }}
+                          title="Apagar mensagem"
+                        >
+                          <Trash2 size={14} />
+                        </div>
                       </div>
                     )}
 
@@ -2280,6 +2398,18 @@ const ChatWindow = ({
                             )}
                           </AnimatePresence>
                         </div>
+                        <div className="relative">
+                          <button
+                            className="p-1.5 bg-white rounded-full shadow-md hover:bg-gray-50 text-gray-500"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPinMessage(msg.id, !msg.pinned);
+                            }}
+                            title={msg.pinned ? "Desafixar" : "Fixar mensagem"}
+                          >
+                            {msg.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+                          </button>
+                        </div>
                       </div>
                     )}
 
@@ -2322,6 +2452,47 @@ const ChatWindow = ({
                         )}
                       >
                         <Trash2 size={14} /> Esta mensagem foi apagada
+                      </div>
+                    ) : editingMessageId === msg.id ? (
+                      <div className="min-w-[220px]" onClick={(e) => e.stopPropagation()}>
+                        <textarea
+                          value={editDraft}
+                          onChange={(e) => setEditDraft(e.target.value)}
+                          rows={2}
+                          autoFocus
+                          className="w-full resize-none rounded-lg border border-emerald-400 bg-transparent px-2 py-1 text-sm focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.shiftKey) {
+                              e.preventDefault();
+                              if (editDraft.trim()) {
+                                onEditMessage(msg.id, editDraft);
+                                setEditingMessageId(null);
+                              }
+                            }
+                            if (e.key === "Escape") {
+                              setEditingMessageId(null);
+                            }
+                          }}
+                        />
+                        <div className="flex justify-end gap-2 mt-1">
+                          <button
+                            className="text-[11px] font-medium text-gray-500 hover:text-gray-700 px-2 py-1 rounded"
+                            onClick={() => setEditingMessageId(null)}
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            className="text-[11px] font-medium text-white bg-emerald-600 hover:bg-emerald-700 px-3 py-1 rounded"
+                            onClick={() => {
+                              if (editDraft.trim()) {
+                                onEditMessage(msg.id, editDraft);
+                                setEditingMessageId(null);
+                              }
+                            }}
+                          >
+                            Salvar
+                          </button>
+                        </div>
                       </div>
                     ) : msg.type === "image" ? (
                       <div className="mb-1">
@@ -2375,9 +2546,7 @@ const ChatWindow = ({
                         )}
                       </div>
                     ) : (
-                      <div className="markdown-body">
-                        <Markdown>{msg.content}</Markdown>
-                      </div>
+                      <div className="markdown-body">{renderWithMentions(msg.content)}</div>
                     )}
                     <div className="flex justify-end items-center gap-1 mt-1 select-none">
                       <span
@@ -2388,6 +2557,19 @@ const ChatWindow = ({
                       >
                         {formatSP(new Date(msg.timestamp), "dd/MM/yyyy HH:mm")}
                       </span>
+                      {msg.pinned && !msg.isDeleted && (
+                        <Pin size={11} className="text-emerald-600" />
+                      )}
+                      {msg.editedAt && !msg.isDeleted && (
+                        <span
+                          className={cn(
+                            "text-[10px] italic",
+                            isDarkMode ? "text-gray-400" : "text-gray-500",
+                          )}
+                        >
+                          editado
+                        </span>
+                      )}
                       {msg.sender === currentUser?.username && !msg.isDeleted && (
                         <div className="relative group/status">
                           {msg.status === "read" ? (
@@ -2848,7 +3030,8 @@ const ChatWindow = ({
                   value={input}
                   onChange={(e) => {
                     if (e.target.value.length <= MAX_CHAR_COUNT) {
-                      setInput(e.target.value);
+                      const value = e.target.value;
+                      setInput(value);
                       onTyping(true);
 
                       if (typingTimeoutRef.current) {
@@ -2858,13 +3041,45 @@ const ChatWindow = ({
                       typingTimeoutRef.current = setTimeout(() => {
                         onTyping(false);
                       }, 2000);
+
+                      // "@": abre o seletor de membros do grupo (só em grupos).
+                      const mentionMatch = value.match(/(?:^|\s)@([A-Za-z0-9_]*)$/);
+                      if (chat?.type === "group" && mentionMatch) {
+                        setMentionQuery(mentionMatch[1]);
+                        if (mentionMembers.length === 0) {
+                          apiFetch(`/api/groups/${encodeURIComponent(chat.id)}/members`)
+                            .then((r) => (r.ok ? r.json() : []))
+                            .then((data) =>
+                              setMentionMembers(
+                                Array.isArray(data)
+                                  ? data.map((m: any) => ({
+                                      username: m.username,
+                                      avatar: m.avatar || undefined,
+                                    }))
+                                  : [],
+                              ),
+                            )
+                            .catch(() => {});
+                        }
+                      } else {
+                        setMentionQuery(null);
+                      }
                     }
                   }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
+                      // Com o seletor de menção aberto, Enter escolhe o 1º item.
+                      const filtered = mentionMembers.filter((m) =>
+                        m.username.toLowerCase().includes((mentionQuery || "").toLowerCase()),
+                      );
+                      if (mentionQuery !== null && filtered.length > 0) {
+                        applyMention(filtered[0].username);
+                        return;
+                      }
                       handleSend();
                     }
+                    if (e.key === "Escape") setMentionQuery(null);
                   }}
                   placeholder="Digite uma mensagem"
                   className={cn(
@@ -2879,6 +3094,44 @@ const ChatWindow = ({
                     target.style.height = `${Math.min(target.scrollHeight, 128)}px`;
                   }}
                 />
+                {mentionQuery !== null && chat?.type === "group" && (
+                  <div
+                    className={cn(
+                      "absolute bottom-full left-0 mb-2 w-64 max-h-48 overflow-y-auto custom-scrollbar rounded-xl shadow-xl border z-50",
+                      isDarkMode ? "bg-gray-800 border-gray-700" : "bg-white border-gray-200",
+                    )}
+                  >
+                    {mentionMembers
+                      .filter((m) => m.username.toLowerCase().includes(mentionQuery.toLowerCase()))
+                      .slice(0, 8)
+                      .map((m) => (
+                        <button
+                          key={m.username}
+                          type="button"
+                          className="w-full flex items-center gap-2 px-3 py-2 text-left text-sm hover:bg-emerald-50 dark:hover:bg-gray-700"
+                          onClick={() => applyMention(m.username)}
+                        >
+                          <img
+                            src={
+                              m.avatar ||
+                              `https://picsum.photos/seed/${encodeURIComponent(m.username)}/40/40`
+                            }
+                            alt=""
+                            className="w-6 h-6 rounded-full object-cover"
+                            referrerPolicy="no-referrer"
+                          />
+                          <span className="font-medium text-gray-800 dark:text-gray-100">
+                            @{m.username}
+                          </span>
+                        </button>
+                      ))}
+                    {mentionMembers.filter((m) =>
+                      m.username.toLowerCase().includes(mentionQuery.toLowerCase()),
+                    ).length === 0 && (
+                      <div className="px-3 py-2 text-xs text-gray-400">Nenhum membro</div>
+                    )}
+                  </div>
+                )}
                 {isUploading && (
                   <div className="absolute inset-0 bg-white/80 flex items-center justify-center rounded-xl">
                     <div className="w-4 h-4 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
@@ -4776,6 +5029,41 @@ export default function App() {
           setMessages((prev) =>
             prev.map((m) => (m.id === messageId ? { ...m, isDeleted: true } : m)),
           );
+        } else if (message.type === "message_edited") {
+          const { messageId, content, editedAt } = message.payload;
+          setMessages((prev) =>
+            prev.map((m) => (m.id === messageId ? { ...m, content, editedAt } : m)),
+          );
+        } else if (message.type === "message_pinned") {
+          const { messageId, pinned } = message.payload;
+          setMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, pinned } : m)));
+        } else if (message.type === "message_mentioned") {
+          // Citado em um grupo: notifica mesmo com a conversa aberta.
+          const { chatId, by } = message.payload;
+          const prefs = notifPrefsRef.current;
+          if (!prefs.enabled || prefs.mutedChats.includes(chatId) || by === currentUser.username)
+            return;
+          const chatName = chatsRef.current.find((c) => c.id === chatId)?.name || chatId;
+          playAlert("message");
+          if (isNative()) {
+            void nativeNotifyMessage({
+              title: chatName,
+              body: `${by} mencionou você`,
+              chatId,
+              username: by,
+            });
+          } else {
+            showDesktopNotification({
+              title: chatName,
+              body: `${by} mencionou você`,
+              tag: `mention-${chatId}`,
+              onClick: () => {
+                window.focus();
+                setActiveChatId(chatId);
+                setIsSidebarOpen(false);
+              },
+            });
+          }
         } else if (message.type === "clear_chat") {
           const { chatId } = message.payload;
           if (chatId === activeChatIdRef.current) setMessages([]);
@@ -5149,6 +5437,28 @@ export default function App() {
         JSON.stringify({
           type: "delete_message",
           payload: { messageId, chatId: activeChatId },
+        }),
+      );
+    }
+  };
+
+  const handleEditMessage = (messageId: number, content: string) => {
+    if (socket && activeChatId && content.trim()) {
+      socket.send(
+        JSON.stringify({
+          type: "edit_message",
+          payload: { messageId, chatId: activeChatId, content: content.trim() },
+        }),
+      );
+    }
+  };
+
+  const handlePinMessage = (messageId: number, pinned: boolean) => {
+    if (socket && activeChatId) {
+      socket.send(
+        JSON.stringify({
+          type: "pin_message",
+          payload: { messageId, chatId: activeChatId, pinned },
         }),
       );
     }
@@ -5593,6 +5903,8 @@ export default function App() {
               isTyping={typingStatus[activeChatId || ""] || false}
               currentUser={currentUser}
               onDeleteMessage={handleDeleteMessage}
+              onEditMessage={handleEditMessage}
+              onPinMessage={handlePinMessage}
               onTyping={handleTyping}
               onReaction={handleReaction}
               chats={chats}

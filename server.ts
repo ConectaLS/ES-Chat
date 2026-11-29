@@ -224,6 +224,8 @@ addColumn("ALTER TABLE messages ADD COLUMN read_timestamp DATETIME");
 addColumn("ALTER TABLE messages ADD COLUMN is_deleted INTEGER DEFAULT 0");
 addColumn("ALTER TABLE messages ADD COLUMN reply_to_id INTEGER");
 addColumn("ALTER TABLE messages ADD COLUMN thumbnail_url TEXT");
+addColumn("ALTER TABLE messages ADD COLUMN edited_at DATETIME");
+addColumn("ALTER TABLE messages ADD COLUMN pinned INTEGER DEFAULT 0");
 addColumn("ALTER TABLE users ADD COLUMN is_online INTEGER DEFAULT 0");
 addColumn("ALTER TABLE users ADD COLUMN last_seen DATETIME");
 addColumn("ALTER TABLE users ADD COLUMN bio TEXT");
@@ -1467,6 +1469,8 @@ async function startServer() {
           m.status,
           strftime('%Y-%m-%dT%H:%M:%SZ', m.read_timestamp) as readTimestamp,
           m.is_deleted as isDeleted,
+          m.pinned,
+          strftime('%Y-%m-%dT%H:%M:%SZ', m.edited_at) as editedAt,
           r.id as replyToId, r.sender as replyToSender, r.content as replyToContent, r.type as replyToType,
           r.thumbnail_url as replyToThumbnail
         FROM messages m
@@ -1491,6 +1495,8 @@ async function startServer() {
       status: m.status,
       readTimestamp: m.readTimestamp,
       isDeleted: !!m.isDeleted,
+      pinned: !!m.pinned,
+      editedAt: m.editedAt || undefined,
       replyTo: m.replyToId
         ? {
             id: m.replyToId,
@@ -1869,6 +1875,29 @@ async function startServer() {
           };
 
           sendToUsers(getChatParticipants(chatId), broadcastMessage);
+
+          // Menções @usuario em grupos: avisa diretamente quem foi citado
+          // (o broadcast acima já entregou a mensagem; este evento é o gatilho
+          // de notificação/highlight para o mencionado).
+          const chatRow = db.prepare("SELECT type FROM chats WHERE id = ?").get(chatId) as any;
+          if (chatRow?.type === "group" && type === "text") {
+            const mentioned = new Set<string>();
+            for (const m of String(content).matchAll(/@([A-Za-z0-9_]{3,})/g)) {
+              mentioned.add(m[1]);
+            }
+            if (mentioned.size > 0) {
+              const members = db
+                .prepare("SELECT username FROM chat_members WHERE chat_id = ?")
+                .all(chatId) as any[];
+              const targets = members
+                .map((m) => m.username)
+                .filter((u) => u !== sender && mentioned.has(u));
+              sendToUsers(targets, {
+                type: "message_mentioned",
+                payload: { chatId, messageId: info.lastInsertRowid, by: sender },
+              });
+            }
+          }
           return;
         }
 
@@ -1952,6 +1981,49 @@ async function startServer() {
           sendToUsers(getChatParticipants(msg.chat_id), {
             type: "delete_message",
             payload: { messageId, chatId: msg.chat_id },
+          });
+          return;
+        }
+
+        if (message.type === "edit_message") {
+          const messageId = Number(message.payload?.messageId);
+          const content = String(message.payload?.content ?? "").trim();
+          if (!messageId || !content || content.length > 4096) return;
+          const msg = db
+            .prepare("SELECT id, sender, chat_id, type, is_deleted FROM messages WHERE id = ?")
+            .get(messageId) as any;
+          // Só o autor pode editar, só texto (não mídia apagada) e só se participa.
+          if (!msg || msg.sender !== sender || msg.type !== "text" || msg.is_deleted) return;
+          if (!isChatParticipant(msg.chat_id, sender)) return;
+
+          const editedAt = nowIso();
+          db.prepare("UPDATE messages SET content = ?, edited_at = ? WHERE id = ?").run(
+            content,
+            editedAt,
+            messageId,
+          );
+
+          sendToUsers(getChatParticipants(msg.chat_id), {
+            type: "message_edited",
+            payload: { messageId, chatId: msg.chat_id, content, editedAt },
+          });
+          return;
+        }
+
+        if (message.type === "pin_message") {
+          const messageId = Number(message.payload?.messageId);
+          const pinned = !!message.payload?.pinned;
+          if (!messageId) return;
+          const msg = db
+            .prepare("SELECT id, chat_id, is_deleted FROM messages WHERE id = ?")
+            .get(messageId) as any;
+          if (!msg || msg.is_deleted || !isChatParticipant(msg.chat_id, sender)) return;
+
+          db.prepare("UPDATE messages SET pinned = ? WHERE id = ?").run(pinned ? 1 : 0, messageId);
+
+          sendToUsers(getChatParticipants(msg.chat_id), {
+            type: "message_pinned",
+            payload: { messageId, chatId: msg.chat_id, pinned },
           });
           return;
         }

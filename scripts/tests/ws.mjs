@@ -247,6 +247,97 @@ const main = async () => {
     JSON.stringify(ev && ev.payload),
   );
 
+  // 12. edição de mensagem própria propaga message_edited
+  memberWs.events.length = 0;
+  adminWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, content: "texto original", type: "text" },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  const editableId = ev?.payload?.id;
+  check("mensagem para edição entregue", !!editableId, JSON.stringify(ev && ev.payload));
+
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "edit_message",
+      payload: { messageId: editableId, chatId: msgGroupId, content: "texto editado" },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "message_edited");
+  check(
+    "message_edited entregue ao membro",
+    !!ev && ev.payload.messageId === editableId && ev.payload.content === "texto editado",
+    JSON.stringify(ev && ev.payload),
+  );
+
+  // 13. editar mensagem de outro usuário é ignorado
+  memberWs.events.length = 0;
+  memberWs.ws.send(
+    JSON.stringify({
+      type: "edit_message",
+      payload: { messageId: editableId, chatId: msgGroupId, content: "intruso" },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  check(
+    "edição por não-autor é ignorada",
+    !memberWs.events.find((e) => e.type === "message_edited"),
+    JSON.stringify(memberWs.events.map((e) => e.type)),
+  );
+
+  // 14. fixar e desafixar propaga message_pinned
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "pin_message",
+      payload: { messageId: editableId, chatId: msgGroupId, pinned: true },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "message_pinned");
+  check(
+    "message_pinned entregue ao membro",
+    !!ev && ev.payload.messageId === editableId && ev.payload.pinned === true,
+    JSON.stringify(ev && ev.payload),
+  );
+
+  memberWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "pin_message",
+      payload: { messageId: editableId, chatId: msgGroupId, pinned: false },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "message_pinned");
+  check(
+    "message_pinned (desafixar) entregue",
+    !!ev && ev.payload.pinned === false,
+    JSON.stringify(ev && ev.payload),
+  );
+
+  // 15. menção @usuario em grupo dispara message_mentioned só para o citado
+  memberWs.events.length = 0;
+  adminWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, content: `oi @${member} olha isso`, type: "text" },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "message_mentioned");
+  check(
+    "message_mentioned entregue ao citado",
+    !!ev && ev.payload.by === admin && ev.payload.chatId === msgGroupId,
+    JSON.stringify(ev && ev.payload),
+  );
+  check(
+    "message_mentioned não vai para quem não foi citado",
+    !adminWs.events.find((e) => e.type === "message_mentioned"),
+    JSON.stringify(adminWs.events.map((e) => e.type)),
+  );
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });
