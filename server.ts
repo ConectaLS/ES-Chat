@@ -1776,6 +1776,12 @@ async function startServer() {
       db.prepare(
         "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
       ).run(chatId);
+      db.prepare(
+        "DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
+      db.prepare(
+        "DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
       db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
       db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
       db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
@@ -1810,6 +1816,12 @@ async function startServer() {
     if (members.length === 0) {
       db.prepare(
         "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
+      db.prepare(
+        "DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
+      db.prepare(
+        "DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
       ).run(chatId);
       db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
       db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
@@ -1993,6 +2005,12 @@ async function startServer() {
     const removeGroup = db.transaction(() => {
       db.prepare(
         "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
+      db.prepare(
+        "DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
+      db.prepare(
+        "DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
       ).run(chatId);
       db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
       db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
@@ -2350,9 +2368,22 @@ async function startServer() {
     if (!msg) return res.status(404).json({ error: "Mensagem não encontrada" });
     db.prepare("UPDATE messages SET is_deleted = 1, content = '' WHERE id = ?").run(id);
     db.prepare("DELETE FROM reactions WHERE message_id = ?").run(id);
+    db.prepare("DELETE FROM poll_votes WHERE message_id = ?").run(id);
+    db.prepare("DELETE FROM message_reads WHERE message_id = ?").run(id);
+    // Se era a última visível, o preview da lista muda junto (mesmo fluxo do
+    // delete manual via WebSocket).
+    const last = db
+      .prepare(
+        `SELECT content, type, is_deleted FROM messages
+         WHERE chat_id = ? AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY datetime(timestamp) DESC, id DESC LIMIT 1`,
+      )
+      .get(msg.chat_id, nowIso()) as any;
+    const lastMessage = last ? messagePreview(last) : "";
+    db.prepare("UPDATE chats SET last_message = ? WHERE id = ?").run(lastMessage, msg.chat_id);
     sendToUsers(getChatParticipants(msg.chat_id), {
       type: "delete_message",
-      payload: { messageId: id, chatId: msg.chat_id },
+      payload: { messageId: id, chatId: msg.chat_id, lastMessage },
     });
     res.json({ success: true });
   });
@@ -2712,6 +2743,7 @@ async function startServer() {
           );
           db.prepare("DELETE FROM reactions WHERE message_id = ?").run(messageId);
           db.prepare("DELETE FROM poll_votes WHERE message_id = ?").run(messageId);
+          db.prepare("DELETE FROM message_reads WHERE message_id = ?").run(messageId);
 
           // Se era a última visível, o preview da lista muda junto.
           const last = db
@@ -2904,6 +2936,12 @@ async function startServer() {
             if (!remaining?.count) {
               db.prepare(
                 "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+              ).run(chatId);
+              db.prepare(
+                "DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+              ).run(chatId);
+              db.prepare(
+                "DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
               ).run(chatId);
               db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
               db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
