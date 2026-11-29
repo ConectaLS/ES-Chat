@@ -37,6 +37,12 @@ export interface Chat {
   memberCount?: number;
   /** Groups only: whether the current user administers the group. */
   isAdmin?: boolean;
+  /** Groups only: description ("sobre") of the group. */
+  about?: string;
+  /** Groups only: when true, only admins may send messages. */
+  adminsOnlySend?: boolean;
+  /** Groups only: code used by the invite link /?join=... */
+  inviteCode?: string;
 }
 
 export interface GroupMember {
@@ -65,10 +71,21 @@ export type WSMessage =
     }
   | { type: "pin_message"; payload: { messageId: number; chatId: string; pinned: boolean } }
   | { type: "message_pinned"; payload: { messageId: number; chatId: string; pinned: boolean } }
-  | { type: "message_mentioned"; payload: { chatId: string; messageId: number; by: string } }
+  | {
+      type: "message_mentioned";
+      payload: { chatId: string; messageId: number; by: string; all?: boolean };
+    }
   | {
       type: "group_updated";
-      payload: { chatId: string; name?: string; members?: GroupMember[]; memberCount?: number };
+      payload: {
+        chatId: string;
+        name?: string;
+        about?: string;
+        avatar?: string;
+        adminsOnlySend?: boolean;
+        members?: GroupMember[];
+        memberCount?: number;
+      };
     }
   | { type: "group_deleted"; payload: { chatId: string } }
   | { type: "new_user"; payload: any }

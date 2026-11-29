@@ -388,6 +388,177 @@ const main = async () => {
   });
   check("upload html => 400", upHtml.status === 400, String(upHtml.status));
 
+  // --- Fase 3: convite, descrição, foto, permissões, broadcast, exclusão ---
+  const f3 = await req("/api/groups", {
+    method: "POST",
+    token: tokens[admin],
+    body: { name: `F3 Grupo ${suffix}`, members: [member] },
+  });
+  const f3Id = f3.data?.group?.id;
+  check("F3: grupo criado", !!f3Id, JSON.stringify(f3.data));
+
+  const f3Info = await req(`/api/groups/${f3Id}/members`, { token: tokens[admin] });
+  check(
+    "F3: members devolve inviteCode/about/adminsOnlySend",
+    f3Info.status === 200 &&
+      !!f3Info.data.inviteCode &&
+      f3Info.data.about === "" &&
+      f3Info.data.adminsOnlySend === false,
+    JSON.stringify({
+      inviteCode: f3Info.data?.inviteCode,
+      about: f3Info.data?.about,
+      adminsOnlySend: f3Info.data?.adminsOnlySend,
+    }),
+  );
+
+  const putAbout = await req(`/api/groups/${f3Id}`, {
+    method: "PUT",
+    token: tokens[admin],
+    body: { about: "Descrição do grupo F3" },
+  });
+  check(
+    "F3: PUT about persiste",
+    putAbout.status === 200 && putAbout.data.about === "Descrição do grupo F3",
+    JSON.stringify(putAbout.data),
+  );
+
+  const putAvatarBad = await req(`/api/groups/${f3Id}`, {
+    method: "PUT",
+    token: tokens[admin],
+    body: { avatar: "javascript:alert(1)" },
+  });
+  check("F3: avatar javascript: => 400", putAvatarBad.status === 400, String(putAvatarBad.status));
+
+  const putAvatarOk = await req(`/api/groups/${f3Id}`, {
+    method: "PUT",
+    token: tokens[admin],
+    body: { avatar: "https://example.com/g.png" },
+  });
+  check(
+    "F3: avatar https => 200",
+    putAvatarOk.status === 200 && putAvatarOk.data.avatar === "https://example.com/g.png",
+    JSON.stringify(putAvatarOk.data),
+  );
+
+  const putNoAdmin = await req(`/api/groups/${f3Id}`, {
+    method: "PUT",
+    token: tokens[member],
+    body: { about: "hack" },
+  });
+  check("F3: não-admin PUT => 403", putNoAdmin.status === 403, String(putNoAdmin.status));
+
+  const putLock = await req(`/api/groups/${f3Id}`, {
+    method: "PUT",
+    token: tokens[admin],
+    body: { adminsOnlySend: true },
+  });
+  check(
+    "F3: travar só-admins-enviam",
+    putLock.status === 200 && putLock.data.adminsOnlySend === true,
+    JSON.stringify(putLock.data),
+  );
+
+  const joinOk = await req("/api/groups/join", {
+    method: "POST",
+    token: tokens[guest],
+    body: { code: f3Info.data.inviteCode },
+  });
+  check(
+    "F3: join por convite",
+    joinOk.status === 200 && joinOk.data.chatId === f3Id,
+    JSON.stringify(joinOk.data),
+  );
+
+  const joinAgain = await req("/api/groups/join", {
+    method: "POST",
+    token: tokens[guest],
+    body: { code: f3Info.data.inviteCode },
+  });
+  check("F3: join duplicado => 409", joinAgain.status === 409, String(joinAgain.status));
+
+  const joinBad = await req("/api/groups/join", {
+    method: "POST",
+    token: tokens[guest],
+    body: { code: "nao-existe" },
+  });
+  check("F3: convite inválido => 404", joinBad.status === 404, String(joinBad.status));
+
+  const promote = await req(`/api/groups/${f3Id}/admin`, {
+    method: "POST",
+    token: tokens[admin],
+    body: { username: member, admin: true },
+  });
+  check("F3: promover 2º admin", promote.status === 200, String(promote.status));
+
+  const demote = await req(`/api/groups/${f3Id}/admin`, {
+    method: "POST",
+    token: tokens[admin],
+    body: { username: member, admin: false },
+  });
+  check("F3: rebaixar admin", demote.status === 200, String(demote.status));
+
+  const demoteLast = await req(`/api/groups/${f3Id}/admin`, {
+    method: "POST",
+    token: tokens[admin],
+    body: { username: admin, admin: false },
+  });
+  check(
+    "F3: último admin não sai do cargo => 400",
+    demoteLast.status === 400,
+    String(demoteLast.status),
+  );
+
+  const bc = await req("/api/broadcast", {
+    method: "POST",
+    token: tokens[admin],
+    body: { chats: [f3Id], content: "olá broadcast" },
+  });
+  check("F3: broadcast sent=1", bc.status === 200 && bc.data.sent === 1, JSON.stringify(bc.data));
+
+  const bcMsgs = await req(`/api/messages/${f3Id}`, { token: tokens[member] });
+  check(
+    "F3: broadcast entregue nas mensagens",
+    (bcMsgs.data || []).some((m) => m.content === "olá broadcast"),
+    String(bcMsgs.status),
+  );
+
+  const bcEmpty = await req("/api/broadcast", {
+    method: "POST",
+    token: tokens[admin],
+    body: { chats: [f3Id], content: "   " },
+  });
+  check("F3: broadcast vazio => 400", bcEmpty.status === 400, String(bcEmpty.status));
+
+  const bcOut = await req("/api/broadcast", {
+    method: "POST",
+    token: tokens[guest],
+    body: { chats: ["group-inexistente"], content: "x" },
+  });
+  check(
+    "F3: broadcast sem participação => sent 0",
+    bcOut.status === 200 && bcOut.data.sent === 0,
+    JSON.stringify(bcOut.data),
+  );
+
+  const delNoAdmin = await req(`/api/groups/${f3Id}/delete`, {
+    method: "POST",
+    token: tokens[member],
+  });
+  check("F3: delete por não-admin => 403", delNoAdmin.status === 403, String(delNoAdmin.status));
+
+  const delOk = await req(`/api/groups/${f3Id}/delete`, {
+    method: "POST",
+    token: tokens[admin],
+  });
+  check(
+    "F3: delete por admin",
+    delOk.status === 200 && delOk.data.deleted === true,
+    JSON.stringify(delOk.data),
+  );
+
+  const afterDel = await req(`/api/groups/${f3Id}/members`, { token: tokens[admin] });
+  check("F3: grupo excluído => 403", afterDel.status === 403, String(afterDel.status));
+
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
 
   // Limpa os usuários criados pela suíte: o banco fica só com contas reais.

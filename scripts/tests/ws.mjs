@@ -358,6 +358,100 @@ const main = async () => {
     JSON.stringify(ev && ev.payload),
   );
 
+  // 17. grupo travado ("só admins enviam"): mensagem do membro não circula
+  const lockRes = await req(`/api/groups/${msgGroupId}`, {
+    method: "PUT",
+    token: tokens[admin],
+    body: { adminsOnlySend: true },
+  });
+  check("F3: PUT trava o grupo", lockRes.status === 200, String(lockRes.status));
+
+  memberWs.events.length = 0;
+  adminWs.events.length = 0;
+  memberWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, content: "vou tentar mesmo assim", type: "text" },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  check(
+    "F3: mensagem de membro comum não chega quando travado",
+    !memberWs.events.find((e) => e.type === "chat_message") &&
+      !adminWs.events.find((e) => e.type === "chat_message"),
+    JSON.stringify(memberWs.events.map((e) => e.type)),
+  );
+
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, content: "admin pode", type: "text" },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  check(
+    "F3: admin continua enviando com o grupo travado",
+    !!ev && ev.payload.content === "admin pode",
+    JSON.stringify(ev && ev.payload),
+  );
+
+  const unlockRes = await req(`/api/groups/${msgGroupId}`, {
+    method: "PUT",
+    token: tokens[admin],
+    body: { adminsOnlySend: false },
+  });
+  check("F3: PUT destrava o grupo", unlockRes.status === 200, String(unlockRes.status));
+
+  // 18. @todos (só admin dispara) entrega menção "all" para os membros
+  memberWs.events.length = 0;
+  adminWs.events.length = 0;
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, content: "@todos atenção geral", type: "text" },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "message_mentioned");
+  check(
+    "F3: @todos de admin menciona o membro com all=true",
+    !!ev && ev.payload.all === true && ev.payload.by === admin,
+    JSON.stringify(ev && ev.payload),
+  );
+
+  memberWs.events.length = 0;
+  adminWs.events.length = 0;
+  memberWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: { chatId: msgGroupId, content: "@todos sou eu", type: "text" },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  check(
+    "F3: @todos de não-admin não gera menção",
+    !adminWs.events.find((e) => e.type === "message_mentioned"),
+    JSON.stringify(adminWs.events.map((e) => e.type)),
+  );
+
+  // 19. promover segundo admin: group_updated chega com 2 admins
+  adminWs.events.length = 0;
+  const promo = await req(`/api/groups/${msgGroupId}/admin`, {
+    method: "POST",
+    token: tokens[admin],
+    body: { username: member, admin: true },
+  });
+  check("F3: promove membro a admin (REST)", promo.status === 200, String(promo.status));
+  ev = await waitFor(adminWs.events, "group_updated");
+  const adminCount =
+    ev && Array.isArray(ev.payload.members)
+      ? ev.payload.members.filter((m) => m.isAdmin).length
+      : 0;
+  check(
+    "F3: group_updated com 2 administradores",
+    adminCount === 2,
+    JSON.stringify(ev && ev.payload.members),
+  );
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });

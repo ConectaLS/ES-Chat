@@ -47,6 +47,9 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Lock,
+  Megaphone,
+  Link2,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Message, Chat, GroupMember } from "./types";
@@ -199,6 +202,7 @@ const ChatList = ({
   onToggleNotifications,
   mutedChats,
   onAdminClick,
+  onBroadcastClick,
 }: {
   chats: Chat[];
   activeChatId: string | null;
@@ -216,6 +220,7 @@ const ChatList = ({
   onToggleNotifications: () => void;
   mutedChats: string[];
   onAdminClick: () => void;
+  onBroadcastClick: () => void;
 }) => {
   const [searchQuery, setSearchQuery] = useState("");
   const statusFileInputRef = useRef<HTMLInputElement>(null);
@@ -301,6 +306,13 @@ const ChatList = ({
             className="hover:text-emerald-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
           >
             <Users size={20} />
+          </button>
+          <button
+            onClick={onBroadcastClick}
+            title="Broadcast (mensagem para várias conversas)"
+            className="hover:text-emerald-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
+          >
+            <Megaphone size={20} />
           </button>
           {currentUser?.role === "admin" && (
             <button
@@ -893,6 +905,167 @@ const AdminPanel = ({ onClose }: { onClose: () => void }) => {
             )}
           </div>
         )}
+      </div>
+    </div>
+  );
+};
+
+/* ------------------------------- Broadcast ------------------------------ */
+
+// Envia a mesma mensagem para várias conversas de uma vez (fase 3).
+const BroadcastModal = ({
+  isOpen,
+  onClose,
+  chats,
+}: {
+  isOpen: boolean;
+  onClose: () => void;
+  chats: Chat[];
+}) => {
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [sentCount, setSentCount] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setSelected({});
+    setText("");
+    setError("");
+    setSentCount(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  const toggle = (id: string) => setSelected((prev) => ({ ...prev, [id]: !prev[id] }));
+  const ids = Object.keys(selected).filter((id) => selected[id]);
+
+  const send = async () => {
+    if (busy) return;
+    const content = text.trim();
+    if (!content) {
+      setError("Escreva a mensagem do broadcast.");
+      return;
+    }
+    if (ids.length === 0) {
+      setError("Selecione ao menos uma conversa.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const res = await apiFetch("/api/broadcast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chats: ids, content }),
+      });
+      const data = await res.json().catch(() => ({}) as any);
+      if (!res.ok) throw new Error(data.error || "Falha ao enviar");
+      setSentCount(data.sent ?? 0);
+      setText("");
+      setSelected({});
+    } catch (err: any) {
+      setError(err?.message || "Falha ao enviar");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+      <div className="bg-white dark:bg-gray-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl max-h-[90vh] flex flex-col">
+        <div className="p-4 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center bg-gray-50 dark:bg-gray-900">
+          <h2 className="font-bold text-gray-800 dark:text-gray-100 flex items-center gap-2">
+            <Megaphone size={18} className="text-emerald-600" />
+            Broadcast
+          </h2>
+          <button
+            onClick={onClose}
+            className="text-gray-500 hover:text-gray-700 dark:text-gray-400"
+            title="Fechar (Esc)"
+          >
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="p-4 overflow-y-auto custom-scrollbar space-y-3">
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            Escolha as conversas e escreva uma mensagem que será enviada para todas.
+          </p>
+
+          <div className="max-h-48 overflow-y-auto custom-scrollbar border border-gray-100 dark:border-gray-700 rounded-lg divide-y divide-gray-50 dark:divide-gray-700/60">
+            {chats.length === 0 && (
+              <p className="text-xs text-gray-400 text-center py-4">Nenhuma conversa.</p>
+            )}
+            {chats.map((c) => (
+              <label
+                key={c.id}
+                className="flex items-center gap-3 px-3 py-2 hover:bg-gray-50 dark:hover:bg-gray-700 cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  checked={!!selected[c.id]}
+                  onChange={() => toggle(c.id)}
+                  className="w-4 h-4 accent-emerald-500 shrink-0"
+                />
+                <span className="text-sm text-gray-700 dark:text-gray-200 truncate">
+                  {c.name}
+                  <span className="text-gray-400 text-xs">
+                    {c.type === "group" ? " · grupo" : ""}
+                  </span>
+                </span>
+              </label>
+            ))}
+          </div>
+
+          <textarea
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            maxLength={4000}
+            rows={3}
+            placeholder="Mensagem do broadcast…"
+            className="w-full border border-gray-200 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-500 resize-none"
+          />
+
+          {error && (
+            <p className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-lg px-3 py-2 dark:bg-red-950 dark:border-red-900 dark:text-red-400">
+              {error}
+            </p>
+          )}
+          {sentCount !== null && (
+            <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-lg px-3 py-2 dark:bg-emerald-950 dark:border-emerald-900 dark:text-emerald-400">
+              Enviada para {sentCount} conversa{sentCount === 1 ? "" : "s"}.
+            </p>
+          )}
+        </div>
+
+        <div className="p-4 border-t border-gray-100 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 flex gap-2">
+          <button
+            onClick={onClose}
+            className="flex-1 text-sm font-medium text-gray-600 dark:text-gray-300 bg-white border border-gray-200 dark:border-gray-600 dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700 rounded-xl py-2.5"
+          >
+            Fechar
+          </button>
+          <button
+            onClick={() => void send()}
+            disabled={busy}
+            className="flex-1 flex items-center justify-center gap-2 text-sm font-semibold text-white bg-emerald-500 hover:bg-emerald-600 rounded-xl py-2.5 disabled:opacity-50"
+          >
+            {busy ? (
+              <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+            ) : (
+              <Send size={16} />
+            )}
+            Enviar
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -2852,7 +3025,13 @@ const ChatWindow = ({
           isDarkMode ? "bg-gray-800" : "bg-[#f0f2f5]",
         )}
       >
-        {recordedAudio ? (
+        {/* Gate "só admins enviam": em grupo travado, o membro comum vê só o aviso. */}
+        {chat?.type === "group" && chat.adminsOnlySend && !chat.isAdmin ? (
+          <div className="flex-1 flex items-center justify-center gap-2 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl px-3 py-2.5 text-sm text-gray-500 dark:text-gray-400">
+            <Lock size={14} className="shrink-0" />
+            <span>Apenas administradores podem enviar mensagens neste grupo</span>
+          </div>
+        ) : recordedAudio ? (
           <div className="flex-1 flex items-center gap-3 bg-white p-2 rounded-xl shadow-sm border border-gray-200">
             <button
               onClick={clearRecordedAudio}
@@ -3901,6 +4080,14 @@ const GroupInfoModal = ({
   const [allUsers, setAllUsers] = useState<any[]>([]);
   const [userQuery, setUserQuery] = useState("");
   const [busy, setBusy] = useState(false);
+  // Fase 3: descrição, convite, "só admins enviam" e foto do grupo.
+  const [about, setAbout] = useState("");
+  const [adminsOnlySend, setAdminsOnlySend] = useState(false);
+  const [inviteCode, setInviteCode] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [isEditingAbout, setIsEditingAbout] = useState(false);
+  const [aboutDraft, setAboutDraft] = useState("");
+  const avatarInputRef = useRef<HTMLInputElement>(null);
 
   const applyMembers = (next: GroupMember[], chatId: string) => {
     setMembers(next);
@@ -3917,6 +4104,11 @@ const GroupInfoModal = ({
     setShowAddMembers(false);
     setUserQuery("");
     setName(chat?.name || "");
+    setAbout(chat?.about || "");
+    setAdminsOnlySend(!!chat?.adminsOnlySend);
+    setInviteCode(chat?.inviteCode || "");
+    setIsEditingAbout(false);
+    setCopied(false);
     apiFetch(`/api/groups/${encodeURIComponent(chatId)}/members`)
       .then((res) => res.json())
       .then((data) => {
@@ -3927,6 +4119,9 @@ const GroupInfoModal = ({
         setMembers(data.members || []);
         setName(data.name || chat?.name || "");
         setIsAdmin(!!data.isAdmin);
+        setAbout(data.about || "");
+        setAdminsOnlySend(!!data.adminsOnlySend);
+        setInviteCode(data.inviteCode || "");
       })
       .catch(() => setError("Não foi possível carregar os dados do grupo"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3989,16 +4184,76 @@ const GroupInfoModal = ({
       applyMembers(data.members, chatId);
     });
 
-  const handleTransfer = (username: string) =>
+  // Patch genérico em /api/groups/:id (sobre, foto, "só admins enviam"…).
+  const handlePatch = (patch: Record<string, unknown>) =>
     run(async () => {
       if (!chatId) return;
-      const data = await call(`/api/groups/${encodeURIComponent(chatId)}/admin`, "POST", {
-        username,
-      });
+      const data = await call(`/api/groups/${encodeURIComponent(chatId)}`, "PUT", patch);
+      const out: Partial<Chat> = {};
+      if (typeof data.name === "string") {
+        setName(data.name);
+        out.name = data.name;
+      }
+      if (typeof data.about === "string") {
+        setAbout(data.about);
+        out.about = data.about;
+      }
+      if (typeof data.avatar === "string") {
+        out.avatar = data.avatar;
+      }
+      if (typeof data.adminsOnlySend === "boolean") {
+        setAdminsOnlySend(data.adminsOnlySend);
+        out.adminsOnlySend = data.adminsOnlySend;
+      }
+      if (Object.keys(out).length) onGroupUpdated(chatId, out);
+    });
+
+  const handleSetAdmin = (username: string, admin: boolean) =>
+    run(async () => {
+      if (!chatId) return;
+      await call(`/api/groups/${encodeURIComponent(chatId)}/admin`, "POST", { username, admin });
       const updated = await call(`/api/groups/${encodeURIComponent(chatId)}/members`, "GET");
       applyMembers(updated.members, chatId);
-      setIsAdmin(data.admin === currentUser?.username);
+      setIsAdmin(!!updated.isAdmin);
     });
+
+  const handleAvatarFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !chatId) return;
+    run(async () => {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await apiFetch("/api/upload", { method: "POST", body: form });
+      const data = await res.json().catch(() => ({}) as any);
+      if (!res.ok) throw new Error(data.error || "Falha no upload da foto");
+      const put = await call(`/api/groups/${encodeURIComponent(chatId)}`, "PUT", {
+        avatar: data.url,
+      });
+      onGroupUpdated(chatId, { avatar: put.avatar || data.url });
+    });
+  };
+
+  const copyInvite = async () => {
+    const url = `${window.location.origin}/?join=${inviteCode}`;
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      window.prompt("Copiar link de convite:", url);
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleDeleteGroup = () => {
+    if (!chatId) return;
+    if (!window.confirm("Excluir o grupo para todos os participantes? Sem volta.")) return;
+    run(async () => {
+      await call(`/api/groups/${encodeURIComponent(chatId)}/delete`, "POST");
+      onGroupRemoved(chatId);
+      onClose();
+    });
+  };
 
   const handleRename = (newName: string) =>
     run(async () => {
@@ -4044,10 +4299,16 @@ const GroupInfoModal = ({
 
         <div className="p-4 overflow-y-auto custom-scrollbar space-y-4">
           <div className="flex items-center gap-3">
-            <div className="w-16 h-16 rounded-full bg-emerald-100 overflow-hidden shrink-0 flex items-center justify-center">
+            <button
+              type="button"
+              onClick={() => isAdmin && avatarInputRef.current?.click()}
+              disabled={!isAdmin || busy}
+              title={isAdmin ? "Trocar foto do grupo" : "Foto do grupo"}
+              className="w-16 h-16 rounded-full bg-emerald-100 dark:bg-gray-700 overflow-hidden shrink-0 flex items-center justify-center relative group"
+            >
               {chat?.avatar ? (
                 <img
-                  src={chat.avatar}
+                  src={chat?.avatar}
                   className="w-full h-full object-cover"
                   referrerPolicy="no-referrer"
                   alt=""
@@ -4055,7 +4316,19 @@ const GroupInfoModal = ({
               ) : (
                 <Users size={28} className="text-emerald-600" />
               )}
-            </div>
+              {isAdmin && (
+                <span className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                  <Camera size={18} />
+                </span>
+              )}
+            </button>
+            <input
+              ref={avatarInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={handleAvatarFile}
+            />
             <div className="min-w-0 flex-1">
               {isRenaming ? (
                 <form
@@ -4106,9 +4379,106 @@ const GroupInfoModal = ({
           </div>
 
           {error && (
-            <p className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-lg px-3 py-2">
+            <p className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-lg px-3 py-2 dark:bg-red-950 dark:border-red-900 dark:text-red-400">
               {error}
             </p>
+          )}
+
+          {/* Descrição do grupo */}
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-400">
+                Descrição
+              </h4>
+              {isAdmin && !isEditingAbout && (
+                <button
+                  onClick={() => {
+                    setAboutDraft(about);
+                    setIsEditingAbout(true);
+                  }}
+                  className="text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400"
+                >
+                  {about ? "Editar" : "Adicionar"}
+                </button>
+              )}
+            </div>
+            {isEditingAbout ? (
+              <div className="space-y-2">
+                <textarea
+                  autoFocus
+                  value={aboutDraft}
+                  onChange={(e) => setAboutDraft(e.target.value)}
+                  maxLength={500}
+                  rows={3}
+                  placeholder="Sobre este grupo…"
+                  className="w-full border border-gray-200 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-500 resize-none"
+                />
+                <div className="flex gap-2 justify-end">
+                  <button
+                    onClick={() => setIsEditingAbout(false)}
+                    disabled={busy}
+                    className="text-xs px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-600 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    onClick={() => {
+                      void handlePatch({ about: aboutDraft.trim() });
+                      setIsEditingAbout(false);
+                    }}
+                    disabled={busy}
+                    className="text-xs px-3 py-1.5 rounded-lg bg-emerald-500 text-white hover:bg-emerald-600 disabled:opacity-50"
+                  >
+                    Salvar
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="text-sm text-gray-600 dark:text-gray-300">
+                {about || (
+                  <span className="text-gray-400 italic">
+                    {isAdmin ? "Sem descrição. Toque em Adicionar." : "Sem descrição."}
+                  </span>
+                )}
+              </p>
+            )}
+          </div>
+
+          {/* Link de convite */}
+          {inviteCode && (
+            <div>
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-400 mb-1">
+                Link de convite
+              </h4>
+              <button
+                onClick={() => void copyInvite()}
+                disabled={busy}
+                className="w-full flex items-center gap-2 text-sm text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-950 border border-emerald-100 dark:border-emerald-900 rounded-lg px-3 py-2 transition-colors disabled:opacity-50"
+              >
+                <Link2 size={16} className="shrink-0" />
+                <span className="truncate">/?join={inviteCode}</span>
+                <span className="ml-auto text-xs font-semibold shrink-0">
+                  {copied ? "Copiado!" : "Copiar"}
+                </span>
+              </button>
+            </div>
+          )}
+
+          {/* Só admins enviam */}
+          {isAdmin && (
+            <label className="flex items-center justify-between gap-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-2.5 cursor-pointer">
+              <span className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                <Lock size={14} className="text-gray-400" />
+                Só administradores enviam
+              </span>
+              <input
+                type="checkbox"
+                checked={adminsOnlySend}
+                onChange={() => void handlePatch({ adminsOnlySend: !adminsOnlySend })}
+                disabled={busy}
+                className="w-4 h-4 accent-emerald-500 shrink-0"
+              />
+            </label>
           )}
 
           {isAdmin && (
@@ -4206,12 +4576,22 @@ const GroupInfoModal = ({
                       <div className="flex gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
                         {!member.isAdmin && (
                           <button
-                            onClick={() => handleTransfer(member.username)}
+                            onClick={() => handleSetAdmin(member.username, true)}
                             disabled={busy}
                             title="Tornar administrador"
-                            className="p-1.5 rounded-full text-gray-400 hover:text-amber-600 hover:bg-amber-50 disabled:opacity-50"
+                            className="p-1.5 rounded-full text-gray-400 hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950 disabled:opacity-50"
                           >
                             <Crown size={15} />
+                          </button>
+                        )}
+                        {member.isAdmin && (
+                          <button
+                            onClick={() => handleSetAdmin(member.username, false)}
+                            disabled={busy}
+                            title="Remover administração"
+                            className="p-1.5 rounded-full text-gray-400 hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950 disabled:opacity-50"
+                          >
+                            <ShieldOff size={15} />
                           </button>
                         )}
                         <button
@@ -4231,11 +4611,21 @@ const GroupInfoModal = ({
           </div>
         </div>
 
-        <div className="p-4 border-t border-gray-100 bg-gray-50">
+        <div className="p-4 border-t border-gray-100 bg-gray-50 dark:border-gray-700 dark:bg-gray-800 flex flex-col gap-2">
+          {isAdmin && (
+            <button
+              onClick={handleDeleteGroup}
+              disabled={busy}
+              className="w-full flex items-center justify-center gap-2 text-sm font-semibold text-red-600 bg-white border border-red-200 hover:bg-red-50 rounded-xl py-2.5 transition-colors disabled:opacity-50 dark:bg-gray-900 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950"
+            >
+              <Trash2 size={16} />
+              Excluir grupo
+            </button>
+          )}
           <button
             onClick={handleLeave}
             disabled={busy}
-            className="w-full flex items-center justify-center gap-2 text-sm font-semibold text-red-600 bg-white border border-red-100 hover:bg-red-50 rounded-xl py-2.5 transition-colors disabled:opacity-50"
+            className="w-full flex items-center justify-center gap-2 text-sm font-semibold text-red-600 bg-white border border-red-100 hover:bg-red-50 rounded-xl py-2.5 transition-colors disabled:opacity-50 dark:bg-gray-900 dark:border-gray-700 dark:text-red-400 dark:hover:bg-red-950"
           >
             <LogOut size={16} />
             Sair do grupo
@@ -4709,6 +5099,7 @@ export default function App() {
   const [isContactListOpen, setIsContactListOpen] = useState(false);
   const [isGroupInfoOpen, setIsGroupInfoOpen] = useState(false);
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
+  const [isBroadcastOpen, setIsBroadcastOpen] = useState(false);
   // Contato salvo que acabou de se registrar — banner "Iniciar conversa".
   const [contactJoined, setContactJoined] = useState<{ username: string; avatar?: string } | null>(
     null,
@@ -4782,6 +5173,44 @@ export default function App() {
           } catch {}
           return merged;
         });
+      })
+      .catch(() => {});
+  }, [currentUser?.username]);
+
+  // Link de convite ?join=CÓDIGO: entra no grupo (ou abre, se já membro)
+  // assim que o usuário está logado. A URL é limpa na hora para o link não
+  // ser reprocessado em refresh.
+  useEffect(() => {
+    if (!currentUser?.username) return;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("join");
+    if (!code) return;
+    window.history.replaceState({}, "", window.location.pathname + window.location.hash);
+    apiFetch("/api/groups/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}) as any);
+        const open = (chatId: string) => {
+          setActiveChatId(chatId);
+          if (window.innerWidth < 768) setIsSidebarOpen(false);
+        };
+        if (res.ok && data.chatId) {
+          apiFetch("/api/chats")
+            .then((r) => r.json())
+            .then((list) => setChats(Array.isArray(list) ? list : []))
+            .catch(() => {});
+          open(data.chatId);
+        } else if (res.status === 409 && data.chatId) {
+          // Já é membro: só abre a conversa.
+          open(data.chatId);
+        } else if (res.status === 404) {
+          alert("Convite inválido.");
+        } else if (data.error) {
+          alert(data.error);
+        }
       })
       .catch(() => {});
   }, [currentUser?.username]);
@@ -5192,23 +5621,24 @@ export default function App() {
           setMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, pinned } : m)));
         } else if (message.type === "message_mentioned") {
           // Citado em um grupo: notifica mesmo com a conversa aberta.
-          const { chatId, by } = message.payload;
+          const { chatId, by, all } = message.payload;
           const prefs = notifPrefsRef.current;
           if (!prefs.enabled || prefs.mutedChats.includes(chatId) || by === currentUser.username)
             return;
           const chatName = chatsRef.current.find((c) => c.id === chatId)?.name || chatId;
+          const mentionBody = all ? `${by} mencionou todos (@todos)` : `${by} mencionou você`;
           playAlert("message");
           if (isNative()) {
             void nativeNotifyMessage({
               title: chatName,
-              body: `${by} mencionou você`,
+              body: mentionBody,
               chatId,
               username: by,
             });
           } else {
             showDesktopNotification({
               title: chatName,
-              body: `${by} mencionou você`,
+              body: mentionBody,
               tag: `mention-${chatId}`,
               onClick: () => {
                 window.focus();
@@ -5287,7 +5717,8 @@ export default function App() {
         } else if (message.type === "auth_error") {
           handleLogout();
         } else if (message.type === "group_updated") {
-          const { chatId, name, members, memberCount } = message.payload || {};
+          const { chatId, name, members, memberCount, about, avatar, adminsOnlySend } =
+            message.payload || {};
           if (!chatId) return;
 
           // I was removed from this group: drop it from my list entirely.
@@ -5306,6 +5737,9 @@ export default function App() {
                     ...c,
                     ...(name ? { name } : {}),
                     ...(typeof memberCount === "number" ? { memberCount } : {}),
+                    ...(typeof about === "string" ? { about } : {}),
+                    ...(avatar ? { avatar } : {}),
+                    ...(typeof adminsOnlySend === "boolean" ? { adminsOnlySend } : {}),
                     ...(Array.isArray(members)
                       ? {
                           isAdmin: members.some(
@@ -6046,6 +6480,7 @@ export default function App() {
               onToggleNotifications={toggleNotifications}
               mutedChats={notifPrefs.mutedChats}
               onAdminClick={() => setIsAdminPanelOpen(true)}
+              onBroadcastClick={() => setIsBroadcastOpen(true)}
             />
           </div>
 
@@ -6407,6 +6842,13 @@ export default function App() {
       {isAdminPanelOpen && currentUser?.role === "admin" && (
         <AdminPanel onClose={() => setIsAdminPanelOpen(false)} />
       )}
+
+      {/* Broadcast para várias conversas */}
+      <BroadcastModal
+        isOpen={isBroadcastOpen}
+        onClose={() => setIsBroadcastOpen(false)}
+        chats={chats}
+      />
 
       {/* Contato salvo que acabou de se registrar */}
       {contactJoined && (

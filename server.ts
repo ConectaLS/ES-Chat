@@ -12,6 +12,7 @@ import fs from "fs";
 import sharp from "sharp";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
+import { randomBytes } from "node:crypto";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uploadDir = path.join(__dirname, "uploads");
@@ -238,6 +239,13 @@ addColumn("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'");
 addColumn("ALTER TABLE users ADD COLUMN banned INTEGER DEFAULT 0");
 // Telefone usado para casar contatos salvos com contas registradas.
 addColumn("ALTER TABLE users ADD COLUMN phone TEXT");
+// Fase 3: descrição, link de convite e "só admins enviam" no grupo.
+addColumn("ALTER TABLE chats ADD COLUMN about TEXT");
+addColumn("ALTER TABLE chats ADD COLUMN invite_code TEXT");
+addColumn("ALTER TABLE chats ADD COLUMN admins_only_send INTEGER DEFAULT 0");
+
+// Código de convite único por grupo (link de entrada via /?join=<code>).
+const randomInvite = () => randomBytes(8).toString("hex");
 
 // A conta dona do projeto é sempre administradora do painel.
 db.prepare("UPDATE users SET role = 'admin' WHERE username = 'admin'").run();
@@ -1170,7 +1178,7 @@ async function startServer() {
     const groupRows = db
       .prepare(
         `
-        SELECT c.id, c.name, c.avatar, c.last_message,
+        SELECT c.id, c.name, c.avatar, c.about, c.admins_only_send, c.last_message,
                strftime('%Y-%m-%dT%H:%M:%SZ', c.last_timestamp) as last_timestamp
         FROM chats c
         JOIN chat_members cm ON c.id = cm.chat_id
@@ -1196,6 +1204,8 @@ async function startServer() {
           id: c.id,
           name: c.name,
           avatar: c.avatar,
+          about: c.about || "",
+          adminsOnlySend: !!c.admins_only_send,
           type: "group",
           isOnline: false,
           memberCount,
@@ -1258,12 +1268,13 @@ async function startServer() {
     const id = `group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const avatar = `https://picsum.photos/seed/${encodeURIComponent(id)}/100/100`;
     const createdAt = nowIso();
+    const inviteCode = randomInvite();
 
     try {
       const insertGroup = db.transaction(() => {
         db.prepare(
-          "INSERT INTO chats (id, name, avatar, last_message, last_timestamp, type) VALUES (?, ?, ?, ?, ?, 'group')",
-        ).run(id, name, avatar, "Grupo criado", createdAt);
+          "INSERT INTO chats (id, name, avatar, last_message, last_timestamp, type, invite_code) VALUES (?, ?, ?, ?, ?, 'group', ?)",
+        ).run(id, name, avatar, "Grupo criado", createdAt, inviteCode);
         const insertMember = db.prepare(
           "INSERT OR IGNORE INTO chat_members (chat_id, username, is_admin) VALUES (?, ?, 0)",
         );
@@ -1300,7 +1311,11 @@ async function startServer() {
   /* --------------------------- Group management --------------------------- */
 
   const loadGroup = (chatId: string) =>
-    db.prepare("SELECT id, name, avatar, type FROM chats WHERE id = ?").get(chatId) as any;
+    db
+      .prepare(
+        "SELECT id, name, avatar, type, about, admins_only_send, invite_code FROM chats WHERE id = ?",
+      )
+      .get(chatId) as any;
 
   // Every group mutation answers with the same event so clients can refresh
   // their member list, counters and admin badges in one place. `extra` carries
@@ -1317,10 +1332,19 @@ async function startServer() {
     }
 
     const group = loadGroup(chatId);
+    // Grupos antigos podem não ter código: gera sob demanda, uma única vez.
+    let inviteCode = group.invite_code as string | null;
+    if (!inviteCode) {
+      inviteCode = randomInvite();
+      db.prepare("UPDATE chats SET invite_code = ? WHERE id = ?").run(inviteCode, chatId);
+    }
     res.json({
       id: chatId,
       name: group.name,
       avatar: group.avatar,
+      about: group.about || "",
+      adminsOnlySend: !!group.admins_only_send,
+      inviteCode,
       members: groupMembers(chatId),
       isAdmin: isAdminOf(chatId, username),
     });
@@ -1441,50 +1465,232 @@ async function startServer() {
   app.put("/api/groups/:id", (req, res) => {
     const username = getAuthUser(req).username;
     const chatId = req.params.id;
-    const name = String(req.body?.name || "").trim();
+    const hasName = typeof req.body?.name === "string";
+    const name = hasName ? (req.body.name as string).trim() : "";
+    const about = typeof req.body?.about === "string" ? (req.body.about as string) : null;
+    const avatar = typeof req.body?.avatar === "string" ? (req.body.avatar as string).trim() : null;
+    const adminsOnlySend =
+      typeof req.body?.adminsOnlySend === "boolean" ? (req.body.adminsOnlySend as boolean) : null;
 
     if (!isGroup(chatId) || !isChatParticipant(chatId, username)) {
       return res.status(403).json({ error: "Acesso negado a este grupo" });
     }
     if (!isAdminOf(chatId, username)) {
-      return res.status(403).json({ error: "Apenas administradores renomeiam o grupo" });
+      return res.status(403).json({ error: "Apenas administradores editam o grupo" });
     }
-    if (!name) return res.status(400).json({ error: "Nome obrigatório" });
+    if (hasName && !name) return res.status(400).json({ error: "Nome obrigatório" });
+    if (!hasName && about === null && avatar === null && adminsOnlySend === null) {
+      return res.status(400).json({ error: "Nada para atualizar" });
+    }
+    if (about !== null && about.length > 500) {
+      return res.status(400).json({ error: "Descrição muito longa (máx. 500)" });
+    }
+    // A foto vira <img src>: aceitar só http(s) ou arquivo servido por nós.
+    if (avatar !== null && !/^(https?:\/\/|\/uploads\/)\S+$/i.test(avatar)) {
+      return res.status(400).json({ error: "Foto inválida" });
+    }
 
-    db.prepare("UPDATE chats SET name = ? WHERE id = ?").run(name.slice(0, 60), chatId);
-    notifyGroup(chatId, { type: "group_updated", payload: { chatId, name: name.slice(0, 60) } });
-    res.json({ success: true, name: name.slice(0, 60) });
+    const updates: string[] = [];
+    const params: any[] = [];
+    const payload: any = { chatId };
+    if (hasName) {
+      updates.push("name = ?");
+      params.push(name.slice(0, 60));
+      payload.name = name.slice(0, 60);
+    }
+    if (about !== null) {
+      const value = about.slice(0, 500);
+      updates.push("about = ?");
+      params.push(value);
+      payload.about = value;
+    }
+    if (avatar !== null) {
+      const value = avatar.slice(0, 500);
+      updates.push("avatar = ?");
+      params.push(value);
+      payload.avatar = value;
+    }
+    if (adminsOnlySend !== null) {
+      updates.push("admins_only_send = ?");
+      params.push(adminsOnlySend ? 1 : 0);
+      payload.adminsOnlySend = adminsOnlySend;
+    }
+    params.push(chatId);
+    db.prepare(`UPDATE chats SET ${updates.join(", ")} WHERE id = ?`).run(...params);
+
+    notifyGroup(chatId, { type: "group_updated", payload });
+    res.json({ success: true, ...payload });
   });
 
   app.post("/api/groups/:id/admin", (req, res) => {
     const username = getAuthUser(req).username;
     const chatId = req.params.id;
     const target = String(req.body?.username || "").trim();
+    // `admin: true/false` promove/rebaixa sem tocar nos demais (múltiplos
+    // admins). Sem a flag, mantém o comportamento antigo de transferência.
+    const promote = typeof req.body?.admin === "boolean" ? (req.body.admin as boolean) : null;
 
     if (!isGroup(chatId) || !isChatParticipant(chatId, username)) {
       return res.status(403).json({ error: "Acesso negado a este grupo" });
     }
     if (!isAdminOf(chatId, username)) {
-      return res.status(403).json({ error: "Apenas administradores transferem a administração" });
+      return res.status(403).json({ error: "Apenas administradores gerenciam admins" });
     }
     if (!isChatParticipant(chatId, target)) {
       return res.status(404).json({ error: "Participante não encontrado" });
     }
 
-    const transfer = db.transaction(() => {
-      db.prepare("UPDATE chat_members SET is_admin = 0 WHERE chat_id = ?").run(chatId);
+    if (promote === true) {
       db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(
         chatId,
         target,
       );
-    });
-    transfer();
+    } else if (promote === false) {
+      const row = db
+        .prepare("SELECT is_admin FROM chat_members WHERE chat_id = ? AND username = ?")
+        .get(chatId, target) as any;
+      if (row?.is_admin) {
+        const adminCount = (
+          db
+            .prepare(
+              "SELECT COUNT(*) as count FROM chat_members WHERE chat_id = ? AND is_admin = 1",
+            )
+            .get(chatId) as any
+        ).count;
+        if (adminCount <= 1) {
+          return res.status(400).json({ error: "O grupo precisa de pelo menos um administrador" });
+        }
+        db.prepare("UPDATE chat_members SET is_admin = 0 WHERE chat_id = ? AND username = ?").run(
+          chatId,
+          target,
+        );
+      }
+    } else {
+      const transfer = db.transaction(() => {
+        db.prepare("UPDATE chat_members SET is_admin = 0 WHERE chat_id = ?").run(chatId);
+        db.prepare("UPDATE chat_members SET is_admin = 1 WHERE chat_id = ? AND username = ?").run(
+          chatId,
+          target,
+        );
+      });
+      transfer();
+    }
 
     notifyGroup(chatId, {
       type: "group_updated",
       payload: { chatId, members: groupMembers(chatId) },
     });
     res.json({ success: true, admin: target });
+  });
+
+  // Entra num grupo pelo link de convite (/?join=<code>).
+  app.post("/api/groups/join", (req, res) => {
+    const username = getAuthUser(req).username;
+    const code = String(req.body?.code || "").trim();
+    if (!code) return res.status(400).json({ error: "Código do convite obrigatório" });
+
+    const group = db
+      .prepare("SELECT id FROM chats WHERE invite_code = ? AND type = 'group'")
+      .get(code) as any;
+    if (!group) return res.status(404).json({ error: "Convite inválido" });
+
+    const chatId = group.id as string;
+    if (isChatParticipant(chatId, username)) {
+      return res.status(409).json({ error: "Você já está neste grupo", chatId });
+    }
+
+    db.prepare("INSERT INTO chat_members (chat_id, username, is_admin) VALUES (?, ?, 0)").run(
+      chatId,
+      username,
+    );
+    const members = groupMembers(chatId);
+    notifyGroup(chatId, {
+      type: "group_updated",
+      payload: { chatId, members, memberCount: members.length },
+    });
+    res.json({ success: true, chatId, members, memberCount: members.length });
+  });
+
+  // Excluir o grupo para todos os participantes (só administrador).
+  app.post("/api/groups/:id/delete", (req, res) => {
+    const username = getAuthUser(req).username;
+    const chatId = req.params.id;
+
+    if (!isGroup(chatId) || !isChatParticipant(chatId, username)) {
+      return res.status(403).json({ error: "Acesso negado a este grupo" });
+    }
+    if (!isAdminOf(chatId, username)) {
+      return res.status(403).json({ error: "Apenas administradores excluem o grupo" });
+    }
+
+    const previous = getChatParticipants(chatId);
+    const removeGroup = db.transaction(() => {
+      db.prepare(
+        "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
+      db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chat_members WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chats WHERE id = ?").run(chatId);
+    });
+    removeGroup();
+    sendToUsers(previous, { type: "group_deleted", payload: { chatId } });
+    res.json({ success: true, deleted: true });
+  });
+
+  // Broadcast: envia a mesma mensagem para várias conversas de uma vez.
+  app.post("/api/broadcast", (req, res) => {
+    const sender = getAuthUser(req).username;
+    const requested: unknown[] = Array.isArray(req.body?.chats) ? req.body.chats : [];
+    const chatIds: string[] = [...new Set(requested.map((c) => String(c)))].slice(0, 20);
+    const content = String(req.body?.content || "")
+      .trim()
+      .slice(0, 4000);
+
+    if (!content) return res.status(400).json({ error: "Mensagem obrigatória" });
+    if (chatIds.length === 0) {
+      return res.status(400).json({ error: "Selecione ao menos uma conversa" });
+    }
+
+    const timestamp = nowIso();
+    const sent: string[] = [];
+    for (const chatId of chatIds) {
+      if (!isChatParticipant(chatId, sender)) continue;
+      const meta = db
+        .prepare("SELECT type, admins_only_send FROM chats WHERE id = ?")
+        .get(chatId) as any;
+      if (meta?.type === "group" && meta.admins_only_send && !isAdminOf(chatId, sender)) continue;
+
+      const info = db
+        .prepare(
+          "INSERT INTO messages (sender, content, chat_id, type, timestamp, status) VALUES (?, ?, ?, 'text', ?, 'sent')",
+        )
+        .run(sender, content, chatId, timestamp);
+      db.prepare("UPDATE chats SET last_message = ?, last_timestamp = ? WHERE id = ?").run(
+        content.slice(0, 60),
+        timestamp,
+        chatId,
+      );
+      db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
+      sendToUsers(getChatParticipants(chatId), {
+        type: "chat_message",
+        payload: {
+          id: info.lastInsertRowid,
+          sender,
+          content,
+          chatId,
+          type: "text",
+          mediaUrl: null,
+          timestamp,
+          status: "sent",
+          isDeleted: false,
+        },
+      });
+      sent.push(chatId);
+    }
+
+    res.json({ success: true, sent: sent.length, chats: sent });
   });
 
   app.get("/api/messages/:chatId", (req, res) => {
@@ -1824,6 +2030,18 @@ async function startServer() {
           const chatId = String(payload.chatId || "");
           if (!chatId || !isChatParticipant(chatId, sender)) return;
 
+          // "Só admins enviam": grupo travado para membros comuns.
+          const chatMeta = db
+            .prepare("SELECT type, admins_only_send FROM chats WHERE id = ?")
+            .get(chatId) as any;
+          if (
+            chatMeta?.type === "group" &&
+            chatMeta.admins_only_send &&
+            !isAdminOf(chatId, sender)
+          ) {
+            return;
+          }
+
           const allowedTypes = ["text", "image", "audio", "location", "video"];
           const type = allowedTypes.includes(payload.type) ? payload.type : "text";
           const content = typeof payload.content === "string" ? payload.content.slice(0, 5000) : "";
@@ -1927,23 +2145,35 @@ async function startServer() {
           // Menções @usuario em grupos: avisa diretamente quem foi citado
           // (o broadcast acima já entregou a mensagem; este evento é o gatilho
           // de notificação/highlight para o mencionado).
-          const chatRow = db.prepare("SELECT type FROM chats WHERE id = ?").get(chatId) as any;
-          if (chatRow?.type === "group" && type === "text") {
-            const mentioned = new Set<string>();
-            for (const m of String(content).matchAll(/@([A-Za-z0-9_]{3,})/g)) {
-              mentioned.add(m[1]);
-            }
-            if (mentioned.size > 0) {
+          if (chatMeta?.type === "group" && type === "text") {
+            // @all/@todos (só administrador): avisa todo o grupo de uma vez.
+            const wantsAll = /(^|\s)@(all|todos)(?![A-Za-z0-9_])/i.test(String(content));
+            if (wantsAll && isAdminOf(chatId, sender)) {
               const members = db
                 .prepare("SELECT username FROM chat_members WHERE chat_id = ?")
                 .all(chatId) as any[];
-              const targets = members
-                .map((m) => m.username)
-                .filter((u) => u !== sender && mentioned.has(u));
+              const targets = members.map((m) => m.username).filter((u) => u !== sender);
               sendToUsers(targets, {
                 type: "message_mentioned",
-                payload: { chatId, messageId: info.lastInsertRowid, by: sender },
+                payload: { chatId, messageId: info.lastInsertRowid, by: sender, all: true },
               });
+            } else {
+              const mentioned = new Set<string>();
+              for (const m of String(content).matchAll(/@([A-Za-z0-9_]{3,})/g)) {
+                mentioned.add(m[1]);
+              }
+              if (mentioned.size > 0) {
+                const members = db
+                  .prepare("SELECT username FROM chat_members WHERE chat_id = ?")
+                  .all(chatId) as any[];
+                const targets = members
+                  .map((m) => m.username)
+                  .filter((u) => u !== sender && mentioned.has(u));
+                sendToUsers(targets, {
+                  type: "message_mentioned",
+                  payload: { chatId, messageId: info.lastInsertRowid, by: sender },
+                });
+              }
             }
           }
           return;
