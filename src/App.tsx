@@ -453,27 +453,36 @@ const ChatList = ({
           </div>
           <span className="text-xs text-gray-500 font-medium">Texto</span>
         </button>
-        {Object.entries(groupedStatuses).map(([username, userStatuses]) => (
-          <div
-            key={username}
-            className="flex flex-col items-center shrink-0 cursor-pointer"
-            onClick={() => onStatusClick(userStatuses as any[])}
-          >
-            <div className="w-14 h-14 rounded-full border-2 border-emerald-500 p-0.5 mb-1">
-              <img
-                src={
-                  (userStatuses as any[])[0].avatar ||
-                  `https://picsum.photos/seed/${username}/100/100`
-                }
-                className="w-full h-full rounded-full object-cover"
-                referrerPolicy="no-referrer"
-              />
+        {Object.entries(groupedStatuses).map(([username, userStatuses]) => {
+          // Anel verde = tem status não visto; cinza = já assistiu todos.
+          const hasUnseen = (userStatuses as any[]).some((s) => !s.viewedByViewer);
+          return (
+            <div
+              key={username}
+              className="flex flex-col items-center shrink-0 cursor-pointer"
+              onClick={() => onStatusClick(userStatuses as any[])}
+            >
+              <div
+                className={cn(
+                  "w-14 h-14 rounded-full border-2 p-0.5 mb-1 transition-colors",
+                  hasUnseen ? "border-emerald-500" : "border-gray-300 dark:border-gray-600",
+                )}
+              >
+                <img
+                  src={
+                    (userStatuses as any[])[0].avatar ||
+                    `https://picsum.photos/seed/${username}/100/100`
+                  }
+                  className="w-full h-full rounded-full object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+              <span className="text-xs text-gray-500 font-medium truncate w-16 text-center">
+                {username}
+              </span>
             </div>
-            <span className="text-xs text-gray-500 font-medium truncate w-16 text-center">
-              {username}
-            </span>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* Status Upload Preview Modal */}
@@ -4384,10 +4393,13 @@ const StatusViewer = ({
   statuses,
   onClose,
   currentUser,
+  onViewed,
 }: {
   statuses: any[] | null;
   onClose: () => void;
   currentUser: any;
+  /** Avisa o App que um status foi visto para o anel da lista mudar na hora. */
+  onViewed?: (statusId: number) => void;
 }) => {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [progress, setProgress] = useState(0);
@@ -4397,12 +4409,17 @@ const StatusViewer = ({
   const timerRef = useRef<any>(null);
   const progressRef = useRef<any>(null);
   const onCloseRef = useRef(onClose);
+  const onViewedRef = useRef(onViewed);
   const localStatusesRef = useRef(localStatuses);
   const wasEmptyRef = useRef(true);
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    onViewedRef.current = onViewed;
+  }, [onViewed]);
 
   useEffect(() => {
     localStatusesRef.current = localStatuses;
@@ -4484,6 +4501,10 @@ const StatusViewer = ({
               )
             : prev,
         );
+        // Propaga para a lista lateral: sem isso o anel verde do usuário
+        // continuava aceso mesmo depois de assistir (só o fetch inicial do
+        // GET /api/status trazia viewedByViewer).
+        onViewedRef.current?.(status.id);
       })
       .catch(() => {});
 
@@ -7336,14 +7357,42 @@ export default function App() {
   const otherUserInDM = activeChat && activeChat.id?.startsWith("dm-") ? activeChat.name : null;
 
   const ensureLocalMedia = async (kind: "voice" | "video" = "video") => {
+    // Stream antigo com tracks encerradas (chamada anterior) não serve: pedir
+    // de novo senão o PC recebe mídia morta e a chamada "nunca conecta".
+    if (localStreamRef.current) {
+      const hasLiveTrack = localStreamRef.current.getTracks().some((t) => t.readyState === "live");
+      if (!hasLiveTrack) {
+        localStreamRef.current.getTracks().forEach((t) => t.stop());
+        localStreamRef.current = null;
+      }
+    }
     if (!localStreamRef.current) {
-      const stream = await navigator.mediaDevices.getUserMedia(
-        kind === "voice" ? { audio: true } : { video: true, audio: true },
-      );
-      localStreamRef.current = stream;
-      if (localVideoRef.current) {
-        // @ts-ignore
-        localVideoRef.current.srcObject = stream;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(
+          kind === "voice" ? { audio: true } : { video: true, audio: true },
+        );
+        localStreamRef.current = stream;
+        if (localVideoRef.current) {
+          // @ts-ignore
+          localVideoRef.current.srcObject = stream;
+        }
+      } catch (err: any) {
+        // Erros viram mensagem legível: antes o catch vazio deixava o clique
+        // do botão "atender/ligar" morrer em silêncio.
+        const name = err?.name;
+        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+          throw new Error(
+            "Permissão de microfone/câmera negada. Libere o acesso no ícone da barra de endereço e tente de novo.",
+          );
+        }
+        if (name === "NotFoundError" || name === "OverconstrainedError") {
+          throw new Error(
+            kind === "voice"
+              ? "Nenhum microfone encontrado neste dispositivo."
+              : "Câmera ou microfone não encontrado neste dispositivo.",
+          );
+        }
+        throw new Error(err?.message || "Não foi possível acessar microfone/câmera.");
       }
     }
   };
@@ -7579,7 +7628,12 @@ export default function App() {
     }
     if (callInfoRef.current.active || callInfoRef.current.incoming || callInfoRef.current.outgoing)
       return;
-    await ensureLocalMedia(kind);
+    try {
+      await ensureLocalMedia(kind);
+    } catch (err: any) {
+      alert(err?.message || "Não foi possível iniciar a chamada.");
+      return;
+    }
     const pc = await createPeer(otherUserInDM, activeChat.id);
     if (!pc) return;
     const offer = await pc.createOffer();
@@ -7629,7 +7683,12 @@ export default function App() {
       alert("Este grupo não tem outros participantes.");
       return;
     }
-    await ensureLocalMedia("video");
+    try {
+      await ensureLocalMedia("video");
+    } catch (err: any) {
+      alert(err?.message || "Não foi possível iniciar a chamada.");
+      return;
+    }
     const participants = [currentUser.username, ...members];
     for (const member of members) {
       const pc = await createPeer(member, activeChat.id);
@@ -7665,7 +7724,10 @@ export default function App() {
 
   const acceptCall = async () => {
     const info = callInfoRef.current;
-    if (!currentUser || !info.from || !info.offer) return;
+    if (!currentUser || !info.from || !info.offer) {
+      alert("Oferta da chamada perdida — peça para a pessoa ligar de novo.");
+      return;
+    }
     stopRingtones();
     try {
       await ensureLocalMedia(info.kind || "video");
@@ -7715,7 +7777,12 @@ export default function App() {
         }
       }
       await processPendingOffers(info.chatId);
-    } catch {}
+    } catch (err: any) {
+      // Sem este feedback o clique em "atender" morria em silêncio e o
+      // usuário só conseguia desligar. A UI de recebida fica para retry.
+      console.error("Falha ao atender chamada:", err);
+      alert(err?.message || "Não foi possível atender a chamada. Tente novamente.");
+    }
   };
 
   const endCall = (notify: boolean = true) => {
@@ -8379,6 +8446,14 @@ export default function App() {
         statuses={activeStatuses}
         onClose={() => setActiveStatuses(null)}
         currentUser={currentUser}
+        onViewed={(id) => {
+          // Marca como visto nas duas listas: a do topo (anel lateral) e a
+          // que está aberta no visualizador.
+          const mark = (list: any[] | null) =>
+            list ? list.map((s) => (s.id === id ? { ...s, viewedByViewer: true } : s)) : list;
+          setStatuses(mark);
+          setActiveStatuses(mark);
+        }}
       />
 
       {/* Create Group Modal */}
