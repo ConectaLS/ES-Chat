@@ -658,6 +658,47 @@ const main = async () => {
   );
   const f6AiReplyId = f6AiReply?.payload?.id;
 
+  // F7. reconexão: derruba o socket, religa e confirma que o broadcast volta
+  // a chegar (o cliente reflete isso com a fila + refreshChats no onopen).
+  const f7Group = await req("/api/groups", {
+    method: "POST",
+    token: tokens[admin],
+    body: { name: `WS Reconnect ${suffix}`, members: [guest] },
+  });
+  const f7GroupId = f7Group.data.group.id;
+  guestWs.ws.close();
+  await new Promise((r) => setTimeout(r, 300));
+  let guest2 = null;
+  try {
+    guest2 = await connect(tokens[guest]);
+  } catch {}
+  check(
+    "F7: reconexão do socket autentica de novo",
+    !!guest2 && !!guest2.ws,
+    guest2 ? "" : "connect falhou",
+  );
+
+  if (guest2) {
+    adminWs.events.length = 0;
+    guest2.events.length = 0;
+    adminWs.ws.send(
+      JSON.stringify({
+        type: "chat_message",
+        payload: { chatId: f7GroupId, content: "pós reconexão", type: "text" },
+      }),
+    );
+    ev = await waitFor(guest2.events, "chat_message");
+    check(
+      "F7: cliente reconectado recebe o broadcast",
+      !!ev && ev.payload.content === "pós reconexão" && ev.payload.chatId === f7GroupId,
+      JSON.stringify(ev && ev.payload && ev.payload.content),
+    );
+    // a conexão original do admin segue viva (a remoção do grupo é via REST)
+    await req(`/api/groups/${f7GroupId}/leave`, { method: "POST", token: tokens[guest] });
+    await req(`/api/groups/${f7GroupId}/leave`, { method: "POST", token: tokens[admin] });
+    guest2.ws.close();
+  }
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });

@@ -10,7 +10,8 @@ npm run lint          # tsc --noEmit (sempre rode após editar TS)
 npm run build         # build de produção em dist/
 npm run fmt           # formata com Prettier (estilo definido em .prettierrc)
 npm run fmt:check     # só verifica formatação
-npm run test:all      # lint + testes de API + testes de WebSocket
+npm run test:all      # lint + unit + testes de API + testes de WebSocket
+npm run test:unit     # vitest run (testes unitários em src/*.test.ts)
 npm run test:api      # scripts/tests/api.mjs (precisa do servidor de pé)
 npm run test:ws       # scripts/tests/ws.mjs (precisa do servidor de pé)
 npm run apk           # build do APK InstantBR (release + debug)

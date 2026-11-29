@@ -10,10 +10,11 @@
     "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
     "lint": "tsc --noEmit",
     "test": "vitest --environment jsdom",
+    "test:unit": "vitest run --environment jsdom",
     "apk": "bash scripts/build-apk.sh",
     "test:api": "node scripts/tests/api.mjs",
     "test:ws": "node scripts/tests/ws.mjs",
-    "test:all": "npm run lint && npm run test:api && npm run test:ws",
+    "test:all": "npm run lint && npm run test:unit && npm run test:api && npm run test:ws",
     "fmt": "prettier --write \"src/**/*.{ts,tsx}\" server.ts \"scripts/**/*.{ts,tsx,mjs,js}\" vite.config.ts \"*.md\"",
     "fmt:check": "prettier --check \"src/**/*.{ts,tsx}\" server.ts"
   },

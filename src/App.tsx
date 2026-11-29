@@ -75,6 +75,7 @@ import {
 } from "./nativeNotifications";
 import { startRingback, startRingtone, stopRingtones } from "./ringtone";
 import { cn } from "./lib/utils";
+import { Outbox } from "./outbox";
 import { format, isSameDay } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { toZonedTime } from "date-fns-tz";
@@ -6121,6 +6122,10 @@ export default function App() {
   const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => loadNotificationPrefs());
   const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
   const [isConnected, setIsConnected] = useState(true);
+  // Fila de mensagens escritas enquanto o socket estava fechado (Fase 7):
+  // drenada no próximo onopen, na ordem original.
+  const outboxRef = useRef(new Outbox());
+  const [queuedCount, setQueuedCount] = useState(0);
   // Efémeras vencidas somem da UI sem esperar o sweep do servidor (5 min).
   useEffect(() => {
     const dropExpired = () =>
@@ -6506,12 +6511,36 @@ export default function App() {
     let ws: WebSocket;
     let reconnectTimeout: NodeJS.Timeout;
     let shouldReconnect = true;
+    // true depois da 1ª conexão: distingue reconexão (precisa ressincronizar)
+    // do fetch inicial que já roda acima.
+    let hasConnected = false;
 
     const refreshChats = () => {
       apiFetch(`/api/chats`)
         .then((res) => res.json())
         .then((data) => setChats(Array.isArray(data) ? data : []))
         .catch(() => {});
+    };
+
+    // Envia o que ficou na fila enquanto esteve offline. Se o socket cair no
+    // meio, o restante volta para a fila e sai na próxima reconexão.
+    const flushOutbox = (target: WebSocket) => {
+      const pending = outboxRef.current.drain();
+      if (pending.length === 0) return;
+      const unsent: Record<string, unknown>[] = [];
+      for (const item of pending) {
+        if (target.readyState !== WebSocket.OPEN) {
+          unsent.push(item);
+          continue;
+        }
+        try {
+          target.send(JSON.stringify(item));
+        } catch {
+          unsent.push(item);
+        }
+      }
+      outboxRef.current.restore(unsent);
+      setQueuedCount(outboxRef.current.size);
     };
 
     const connectWebSocket = () => {
@@ -6530,6 +6559,13 @@ export default function App() {
             },
           }),
         );
+        // Reconexão: o que chegou enquanto o socket esteve caído não vem pelo
+        // broadcast — recarrega a lista (previews, badges, presença) e reenvia
+        // as mensagens que ficaram na fila. As mensagens do chat ativo já são
+        // recarregadas pelo effect de [socket] abaixo.
+        if (hasConnected) refreshChats();
+        hasConnected = true;
+        flushOutbox(ws);
       };
 
       ws.onclose = () => {
@@ -7020,6 +7056,9 @@ export default function App() {
       shouldReconnect = false;
       clearTimeout(reconnectTimeout);
       if (ws) ws.close();
+      // Logout/troca de usuário: não reenviar nada do usuário anterior.
+      outboxRef.current.clear();
+      setQueuedCount(0);
     };
   }, [currentUser]); // Connect when user logs in
 
@@ -7034,7 +7073,14 @@ export default function App() {
         .then((res) => res.json())
         .then((data) => {
           if (controller.signal.aborted) return;
-          setMessages(Array.isArray(data) ? data : []);
+          // Merge em vez de replace: uma broadcast que chegue durante o fetch
+          // (reconexão com fila) não pode ser descartada pela resposta velha.
+          setMessages((prev) => {
+            const list = Array.isArray(data) ? data : [];
+            const ids = new Set(list.map((m: any) => m.id));
+            const extras = prev.filter((m: any) => !ids.has(m.id));
+            return extras.length ? [...list, ...extras] : list;
+          });
 
           // Com a aba em segundo plano o badge permanece; ao voltar o listener
           // de visibilitychange faz o mark-as-read.
@@ -7094,29 +7140,35 @@ export default function App() {
   ) => {
     if (!socket || !activeChatId || !currentUser) return;
 
+    const msg = {
+      type: "chat_message",
+      payload: {
+        sender: currentUser.username,
+        content,
+        chatId: activeChatId,
+        type,
+        mediaUrl,
+        replyToId,
+        // Só sai no payload quando marcado: o servidor ignora o resto.
+        ...(ephemeral ? { ephemeral: true } : {}),
+      },
+    };
+
+    // Socket fechado: em vez de perder a mensagem, enfileira — o próximo
+    // onopen drena a fila na ordem original (banner mostra o tamanho).
     if (socket.readyState !== WebSocket.OPEN) {
-      alert("Conexão perdida. Tentando reconectar...");
+      outboxRef.current.enqueue(msg);
+      setQueuedCount(outboxRef.current.size);
       return;
     }
 
     try {
-      const msg = {
-        type: "chat_message",
-        payload: {
-          sender: currentUser.username,
-          content,
-          chatId: activeChatId,
-          type,
-          mediaUrl,
-          replyToId,
-          // Só sai no payload quando marcado: o servidor ignora o resto.
-          ...(ephemeral ? { ephemeral: true } : {}),
-        },
-      };
       socket.send(JSON.stringify(msg));
     } catch (err) {
       console.error("Failed to send message", err);
-      alert("Falha ao enviar mensagem. Tente novamente.");
+      // Send lançou (socket caiu entre a checagem e aqui): guarda para reenviar.
+      outboxRef.current.enqueue(msg);
+      setQueuedCount(outboxRef.current.size);
       return;
     }
 
@@ -7157,7 +7209,18 @@ export default function App() {
             forwardedFrom: originalMessage.forwardedFrom || originalMessage.sender,
           },
         };
-        socket.send(JSON.stringify(msg));
+        // Mesmo send-or-queue do envio normal: offline enfileira (Fase 7).
+        if (socket.readyState === WebSocket.OPEN) {
+          try {
+            socket.send(JSON.stringify(msg));
+          } catch {
+            outboxRef.current.enqueue(msg);
+            setQueuedCount(outboxRef.current.size);
+          }
+        } else {
+          outboxRef.current.enqueue(msg);
+          setQueuedCount(outboxRef.current.size);
+        }
       }
     });
 
@@ -7866,7 +7929,10 @@ export default function App() {
           {!isConnected && (
             <div className="absolute top-0 left-0 w-full bg-red-500 text-white text-xs text-center py-1 z-50 flex items-center justify-center gap-2">
               <AlertCircle size={12} />
-              <span>Conexão perdida. Tentando reconectar...</span>
+              <span>
+                Conexão perdida. Tentando reconectar...
+                {queuedCount > 0 && ` (${queuedCount} na fila)`}
+              </span>
             </div>
           )}
           <div
