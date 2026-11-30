@@ -23,6 +23,22 @@ export function isNative(): boolean {
   }
 }
 
+/**
+ * Fase 18: versionName do APK instalado. O plugin @capacitor/app é carregado
+ * sob demanda (import dinâmico) e pode não existir em builds antigos — nesse
+ * caso devolve null e o banner de atualização trata como desatualizado.
+ */
+export async function nativeAppVersion(): Promise<string | null> {
+  try {
+    if (!Capacitor.isNativePlatform() || !Capacitor.isPluginAvailable("App")) return null;
+    const { App } = await import("@capacitor/app");
+    const info = await App.getInfo();
+    return info.version ? String(info.version) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Cria os canais de notificação e pede permissão (chamar após gesto do usuário). */
 export async function initNativeNotifications(): Promise<boolean> {
   if (!isNative() || nativeReady) return nativeReady;

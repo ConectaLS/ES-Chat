@@ -267,6 +267,7 @@ const main = async () => {
     ["GET", "/api/admin/messages", undefined],
     ["DELETE", "/api/admin/messages/1", undefined],
     ["DELETE", `/api/admin/users/${guest}`, undefined],
+    ["GET", "/api/admin/health", undefined],
   ];
   for (const [method, url, body] of adminBattery) {
     const r = await req(url, { method, token: tokens[admin], body });
@@ -1472,6 +1473,49 @@ const main = async () => {
     db.prepare("DELETE FROM users WHERE username = ?").run(protectedAdmin);
   } catch (err) {
     check("F13: exclusão de conta pelo admin", false, err.message);
+  }
+
+  /* ---------------- F18: saúde operacional (público + admin) -------------- */
+  try {
+    const publicHealth = await req("/api/health");
+    check(
+      "F18: /api/health público responde ok",
+      publicHealth.status === 200 &&
+        publicHealth.data?.ok === true &&
+        typeof publicHealth.data?.uptimeSeconds === "number" &&
+        typeof publicHealth.data?.version === "string",
+      JSON.stringify(publicHealth.data || publicHealth.status),
+    );
+
+    // Mesmo fluxo do F13: promove o guest direto no banco e reloga para pegar
+    // um token com role admin (o 2FA revoga sessões antigas).
+    const { default: Database } = await import("better-sqlite3");
+    const db = new Database("chat.db");
+    db.prepare("UPDATE users SET role = 'admin' WHERE username = ?").run(guest);
+    const relogin = await req("/api/login", {
+      method: "POST",
+      body: { username: guest, password: "senha-teste-123" },
+    });
+    const adminToken = relogin.data?.token;
+    const health = await req("/api/admin/health", { token: adminToken });
+    check(
+      "F18: /api/admin/health devolve métricas completas",
+      health.status === 200 &&
+        health.data?.ok === true &&
+        typeof health.data?.ws?.clients === "number" &&
+        typeof health.data?.ws?.messagesIn === "number" &&
+        typeof health.data?.ws?.messagesOut === "number" &&
+        typeof health.data?.broadcast?.avgMs === "number" &&
+        typeof health.data?.http?.requests === "number" &&
+        typeof health.data?.http?.rateLimited === "number" &&
+        typeof health.data?.db?.size === "number" &&
+        typeof health.data?.memory?.rss === "number" &&
+        typeof health.data?.apk?.version === "string",
+      JSON.stringify(health.data || health.status),
+    );
+    db.prepare("UPDATE users SET role = 'user' WHERE username = ?").run(guest);
+  } catch (err) {
+    check("F18: saúde operacional", false, err.message);
   }
 
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);

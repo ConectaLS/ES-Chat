@@ -38,6 +38,16 @@ sudo systemctl restart eschat               # reinicia (recompila o frontend)
 
 Os units ficam em `/etc/systemd/system/`.
 
+### Saúde e monitoramento
+
+- `GET /api/health` — sonda pública mínima: `{ ok, version, uptimeSeconds }`
+  (sem token; serve para monitor externo/cron).
+- `GET /api/admin/health` — métricas completas para admin: sockets WS,
+  mensagens recebidas/enviadas, latência média/pior de fan-out, erros HTTP,
+  bloqueios 429, memória, tamanho do `chat.db`/WAL, último backup e APK.
+  Contadores em memória, zerados a cada restart. Visíveis em
+  **Painel administrativo → Saúde** (atualiza a cada 15 s).
+
 ## App Android (InstantBR)
 
 O app nativo é um shell Capacitor (WebView) que carrega o site ao vivo em
@@ -46,8 +56,18 @@ clientes sem republicar o APK.
 
 ```bash
 npm run apk              # build + sync + gradle (release e debug)
-# APKs: dist-android/InstantBR-1.0.0.apk e InstantBR-1.0.0-debug.apk
+# APKs: dist-android/InstantBR-<versão>.apk e InstantBR-<versão>-debug.apk
 ```
+
+A versão do APK tem duas fontes que precisam andar juntas ao publicar um build:
+
+1. `package.json` → `version` (usada pelo servidor em `/api/app/info` e pelo
+   `scripts/build-apk.sh` no nome do arquivo);
+2. `android/app/build.gradle` → `versionName` (mesma string) e `versionCode`
+   (sempre **incrementar** para o Android aceitar a instalação por cima).
+
+Com isso, o app instalado (via `@capacitor/app`) compara a própria versão com
+a publicada e mostra a faixa **“Atualize o InstantBR”** quando há build novo.
 
 Manualmente, o mesmo fluxo é:
 

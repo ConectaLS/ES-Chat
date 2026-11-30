@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import {
+  Activity,
   Ban,
   BarChart3,
   Database,
   Download,
   FileText,
+  HardDrive,
   KeyRound,
   MessageSquare,
   Plus,
@@ -13,8 +15,10 @@ import {
   Shield,
   ShieldCheck,
   ShieldOff,
+  Timer,
   Trash2,
   Users,
+  Wifi,
   X,
 } from "lucide-react";
 
@@ -26,7 +30,9 @@ import { cn } from "./lib/utils";
 // /api/admin/* no servidor). Carregado sob demanda (React.lazy) para não
 // pesar o bundle inicial.
 export default function AdminPanel({ onClose }: { onClose: () => void }) {
-  const [tab, setTab] = useState<"overview" | "users" | "messages" | "security">("overview");
+  const [tab, setTab] = useState<"overview" | "users" | "messages" | "security" | "health">(
+    "overview",
+  );
   const [stats, setStats] = useState<any>(null);
   const [users, setUsers] = useState<any[]>([]);
   const [messages, setMessages] = useState<any[]>([]);
@@ -38,6 +44,16 @@ export default function AdminPanel({ onClose }: { onClose: () => void }) {
   const [auditCursor, setAuditCursor] = useState(0);
   const [auditBusy, setAuditBusy] = useState(false);
   const [backups, setBackups] = useState<any[]>([]);
+
+  // Fase 18: saúde operacional (contadores em memória do servidor).
+  const [health, setHealth] = useState<any>(null);
+
+  const loadHealth = () => {
+    apiFetch("/api/admin/health")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => setHealth(d))
+      .catch(() => {});
+  };
 
   const loadAll = () => {
     apiFetch("/api/admin/stats")
@@ -164,6 +180,15 @@ export default function AdminPanel({ onClose }: { onClose: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
+  // Fase 18: saúde com auto-refresh enquanto a aba estiver aberta.
+  useEffect(() => {
+    if (tab !== "health") return;
+    loadHealth();
+    const timer = setInterval(loadHealth, 15_000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
+
   const post = async (url: string, body: any) => {
     setBusy(true);
     setError("");
@@ -253,6 +278,46 @@ export default function AdminPanel({ onClose }: { onClose: () => void }) {
       ]
     : [];
 
+  // Fase 18: helpers de apresentação da aba Saúde.
+  const uptimeLabel = (seconds: number) => {
+    const total = Math.max(0, Math.floor(seconds || 0));
+    const days = Math.floor(total / 86_400);
+    const hours = Math.floor((total % 86_400) / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    if (days) return `${days}d ${hours}h`;
+    if (hours) return `${hours}h ${minutes}min`;
+    return `${minutes}min ${total % 60}s`;
+  };
+
+  const metricCard = (icon: React.ReactNode, label: string, value: React.ReactNode) => (
+    <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-3">
+      <div className="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400 mb-1">
+        {icon}
+        <span className="truncate">{label}</span>
+      </div>
+      <div className="text-lg font-bold text-gray-800 dark:text-gray-100 truncate">{value}</div>
+    </div>
+  );
+
+  const infoPanel = (title: string, icon: React.ReactNode, rows: [string, React.ReactNode][]) => (
+    <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-4">
+      <p className="flex items-center gap-1.5 text-sm font-semibold text-gray-700 dark:text-gray-200 mb-3">
+        {icon}
+        {title}
+      </p>
+      <dl className="space-y-1.5 text-xs">
+        {rows.map(([label, value], i) => (
+          <div key={`${label}-${i}`} className="flex items-center justify-between gap-3">
+            <dt className="text-gray-500 dark:text-gray-400">{label}</dt>
+            <dd className="font-medium text-gray-700 dark:text-gray-200 text-right truncate">
+              {value}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+
   const tabBtn = (id: typeof tab, label: string, icon: React.ReactNode) => (
     <button
       onClick={() => setTab(id)}
@@ -299,6 +364,7 @@ export default function AdminPanel({ onClose }: { onClose: () => void }) {
           {tabBtn("users", "Usuários", <Users size={16} />)}
           {tabBtn("messages", "Mensagens", <MessageSquare size={16} />)}
           {tabBtn("security", "Segurança", <ShieldCheck size={16} />)}
+          {tabBtn("health", "Saúde", <Activity size={16} />)}
         </div>
 
         {error && (
@@ -608,6 +674,102 @@ export default function AdminPanel({ onClose }: { onClose: () => void }) {
                 )}
               </div>
             </section>
+          </div>
+        )}
+
+        {tab === "health" && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                Contadores desde o último restart · atualiza a cada 15 s
+              </p>
+              <button
+                onClick={loadHealth}
+                disabled={busy}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-xs font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors disabled:opacity-50"
+              >
+                <RefreshCw size={14} />
+                Atualizar
+              </button>
+            </div>
+
+            {!health ? (
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div
+                    key={i}
+                    className="bg-white/60 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 rounded-xl p-4 h-[76px] animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  {metricCard(<Timer size={13} />, "Uptime", uptimeLabel(health.uptimeSeconds))}
+                  {metricCard(<Wifi size={13} />, "Sockets agora", health.ws.clients)}
+                  {metricCard(
+                    <Activity size={13} />,
+                    "Latência média",
+                    `${health.broadcast.avgMs} ms`,
+                  )}
+                  {metricCard(<ShieldOff size={13} />, "Erros HTTP", health.http.errors)}
+                </div>
+
+                <div className="grid md:grid-cols-2 gap-3">
+                  {infoPanel("Processo", <Activity size={16} className="text-emerald-600" />, [
+                    ["Versão", health.version],
+                    ["Node", health.node],
+                    ["Iniciado em", formatSP(health.startedAt, "dd/MM/yy HH:mm")],
+                    ["Memória (RSS)", formatBytes(health.memory.rss)],
+                    [
+                      "Heap",
+                      `${formatBytes(health.memory.heapUsed)} / ${formatBytes(health.memory.heapTotal)}`,
+                    ],
+                  ])}
+                  {infoPanel("WebSocket", <Wifi size={16} className="text-emerald-600" />, [
+                    ["Conectados agora", health.ws.clients],
+                    ["Conexões desde o start", health.ws.connections],
+                    ["Mensagens recebidas", health.ws.messagesIn],
+                    ["Mensagens enviadas", health.ws.messagesOut],
+                    ["Fan-outs de chat", health.broadcast.count],
+                    ["Pior latência", `${health.broadcast.maxMs} ms`],
+                  ])}
+                  {infoPanel("HTTP", <Activity size={16} className="text-emerald-600" />, [
+                    ["Requisições /api", health.http.requests],
+                    ["Respostas ≥ 400", health.http.errors],
+                    ["Bloqueios 429", health.http.rateLimited],
+                  ])}
+                  {infoPanel(
+                    "Banco de dados",
+                    <Database size={16} className="text-emerald-600" />,
+                    [
+                      ["chat.db", formatBytes(health.db.size)],
+                      ["WAL", formatBytes(health.db.walSize)],
+                      ["Usuários", health.db.users],
+                      ["Mensagens", health.db.messages],
+                      ["Conversas", health.db.chats],
+                      ["Backups", health.backups.count],
+                      ["Último backup", health.backups.last || "nenhum"],
+                    ],
+                  )}
+                  {infoPanel(
+                    "APK publicado",
+                    <HardDrive size={16} className="text-emerald-600" />,
+                    [
+                      ["Versão", `v${health.apk.version}`],
+                      ["Disponível", health.apk.available ? "sim" : "não"],
+                      ["Tamanho", formatBytes(health.apk.size)],
+                      [
+                        "Publicado em",
+                        health.apk.updatedAt
+                          ? formatSP(health.apk.updatedAt, "dd/MM/yy HH:mm")
+                          : "—",
+                      ],
+                    ],
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>

@@ -20,8 +20,13 @@ echo "==> 3/3 gradle"
 (cd android && ./gradlew assembleRelease assembleDebug --no-daemon)
 
 mkdir -p dist-android
-cp android/app/build/outputs/apk/release/app-release.apk dist-android/InstantBR-1.0.0.apk
-cp android/app/build/outputs/apk/debug/app-debug.apk dist-android/InstantBR-1.0.0-debug.apk
+# Versão única: package.json (o servidor lê a mesma em /api/app/info).
+VERSION="$(node -p "require('./package.json').version")"
+cp android/app/build/outputs/apk/release/app-release.apk "dist-android/InstantBR-${VERSION}.apk"
+cp android/app/build/outputs/apk/debug/app-debug.apk "dist-android/InstantBR-${VERSION}-debug.apk"
+
+# Remove APKs de versões antigas para o servidor não servir um arquivo obsoleto.
+find dist-android -maxdepth 1 -name 'InstantBR-*.apk' ! -name "InstantBR-${VERSION}*.apk" -delete
 
 echo
 echo "APKs prontos em dist-android/:"

@@ -68,6 +68,22 @@ const ATTACHMENT_EXT = /\.(pdf|docx?|xlsx?|pptx?|txt|csv|zip)$/i;
 // Rate limiting em memória (sem dependência externa). Limita por IP+rota para
 // conter brute-force em login/register e abuso de upload sem afetar testes.
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+// Fase 18 — métricas em memória (sem Prometheus/agent externo). São contadores
+// desde a subida do processo, expostos em /api/health e /api/admin/health.
+const metrics = {
+  startedAt: Date.now(),
+  httpRequests: 0,
+  httpErrors: 0,
+  rateLimited: 0,
+  wsConnections: 0,
+  wsMessagesIn: 0,
+  wsMessagesOut: 0,
+  broadcastCount: 0,
+  broadcastMsSum: 0,
+  broadcastMsMax: 0,
+};
+
 const rateLimit = (windowMs: number, max: number, scope: string): express.RequestHandler => {
   return (req, res, next) => {
     const key = `${scope}:${req.ip || "unknown"}`;
@@ -79,6 +95,7 @@ const rateLimit = (windowMs: number, max: number, scope: string): express.Reques
     }
     bucket.count += 1;
     if (bucket.count > max) {
+      metrics.rateLimited += 1;
       res.status(429).json({ error: "Muitas tentativas. Aguarde um pouco e tente novamente." });
       return;
     }
@@ -970,6 +987,14 @@ async function startServer() {
   // de X-Forwarded-For para o rate limit ver o IP real do cliente.
   app.set("trust proxy", 1);
   app.use(express.json({ limit: "128kb" }));
+  // Fase 18: contadores HTTP (inclusive os 429 do rate limit) para /api/health.
+  app.use("/api", (_req, res, next) => {
+    metrics.httpRequests += 1;
+    res.on("finish", () => {
+      if (res.statusCode >= 400) metrics.httpErrors += 1;
+    });
+    next();
+  });
   // Teto geral por IP: folgado para uso real e testes, mas segura abuso.
   app.use("/api", rateLimit(60_000, 600, "api"));
 
@@ -1004,11 +1029,21 @@ async function startServer() {
 
   const clientMap = new Map<WebSocket, string>();
 
+  // Fase 18: cada frame enviado conta em wsMessagesOut; o fan-out de mensagem
+  // do chat também alimenta a latência média (persistir → enviar).
+  const recordBroadcast = (startedAt: number) => {
+    const ms = Date.now() - startedAt;
+    metrics.broadcastCount += 1;
+    metrics.broadcastMsSum += ms;
+    if (ms > metrics.broadcastMsMax) metrics.broadcastMsMax = ms;
+  };
+
   const sendToUser = (username: string, payload: any) => {
     const data = JSON.stringify(payload);
     for (const [client, user] of clientMap.entries()) {
       if (user === username && client.readyState === WebSocket.OPEN) {
         client.send(data);
+        metrics.wsMessagesOut += 1;
       }
     }
   };
@@ -1019,6 +1054,7 @@ async function startServer() {
     for (const [client, user] of clientMap.entries()) {
       if (targets.has(user) && client.readyState === WebSocket.OPEN) {
         client.send(data);
+        metrics.wsMessagesOut += 1;
       }
     }
   };
@@ -1027,7 +1063,10 @@ async function startServer() {
     const data = JSON.stringify(payload);
     // Only authenticated sockets receive global events.
     for (const [client] of clientMap.entries()) {
-      if (client.readyState === WebSocket.OPEN) client.send(data);
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(data);
+        metrics.wsMessagesOut += 1;
+      }
     }
   };
 
@@ -1285,7 +1324,17 @@ async function startServer() {
   // tamanho e disponibilidade, para o banner "instale o app" decidir o que
   // oferecer. Ambos ficam ANTES do requireAuth de propósito.
 
-  const APK_VERSION = "1.0.0";
+  // Fase 18: a versão do APK vem do package.json (fonte única — o
+  // scripts/build-apk.sh usa a mesma no nome do arquivo). O app instalado
+  // compara a própria versão com esta para oferecer "Atualizar".
+  const APK_VERSION = (() => {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
+      return String(pkg.version || "0.0.0");
+    } catch {
+      return "0.0.0";
+    }
+  })();
   const apkFile = path.join(__dirname, "dist-android", `InstantBR-${APK_VERSION}.apk`);
 
   const apkStat = () => {
@@ -1319,6 +1368,16 @@ async function startServer() {
       available: !!st,
       size: st ? st.size : 0,
       updatedAt: st ? st.mtime : null,
+    });
+  });
+
+  // Fase 18: sonda pública mínima (monitoramento/túnel não precisam de token).
+  app.get("/api/health", (_req, res) => {
+    res.json({
+      ok: true,
+      version: APK_VERSION,
+      startedAt: new Date(metrics.startedAt).toISOString(),
+      uptimeSeconds: Math.round(process.uptime()),
     });
   });
 
@@ -2876,6 +2935,73 @@ async function startServer() {
     });
   });
 
+  // Fase 18: saúde operacional (só admin). Contadores zera no restart.
+  app.get("/api/admin/health", requireAdmin, (_req, res) => {
+    const count = (sql: string) => (db.prepare(sql).get() as any).count as number;
+    let dbSize = 0;
+    let walSize = 0;
+    try {
+      dbSize = fs.statSync(path.join(__dirname, "chat.db")).size;
+    } catch {}
+    try {
+      walSize = fs.statSync(path.join(__dirname, "chat.db-wal")).size;
+    } catch {}
+
+    let backupCount = 0;
+    let lastBackup: string | null = null;
+    try {
+      const names = fs
+        .readdirSync(path.join(__dirname, "backups"))
+        .filter((f) => /^chat-.*\.db$/.test(f))
+        .sort();
+      backupCount = names.length;
+      lastBackup = names.length ? names[names.length - 1] : null;
+    } catch {}
+
+    const memory = process.memoryUsage();
+    const apk = apkStat();
+    res.json({
+      ok: true,
+      startedAt: new Date(metrics.startedAt).toISOString(),
+      uptimeSeconds: Math.round(process.uptime()),
+      version: APK_VERSION,
+      node: process.version,
+      memory: { rss: memory.rss, heapUsed: memory.heapUsed, heapTotal: memory.heapTotal },
+      ws: {
+        clients: clientMap.size,
+        connections: metrics.wsConnections,
+        messagesIn: metrics.wsMessagesIn,
+        messagesOut: metrics.wsMessagesOut,
+      },
+      broadcast: {
+        count: metrics.broadcastCount,
+        avgMs: metrics.broadcastCount
+          ? Math.round((metrics.broadcastMsSum / metrics.broadcastCount) * 10) / 10
+          : 0,
+        maxMs: metrics.broadcastMsMax,
+      },
+      http: {
+        requests: metrics.httpRequests,
+        errors: metrics.httpErrors,
+        rateLimited: metrics.rateLimited,
+      },
+      db: {
+        size: dbSize,
+        walSize,
+        users: count("SELECT COUNT(*) count FROM users"),
+        messages: count("SELECT COUNT(*) count FROM messages WHERE is_deleted = 0"),
+        chats: count("SELECT COUNT(*) count FROM chats"),
+      },
+      backups: { count: backupCount, last: lastBackup },
+      apk: {
+        version: APK_VERSION,
+        available: !!apk,
+        size: apk ? apk.size : 0,
+        updatedAt: apk ? apk.mtime : null,
+      },
+    });
+  });
+
   app.get("/api/admin/users", requireAdmin, (_req, res) => {
     const rows = db
       .prepare(
@@ -3269,6 +3395,7 @@ async function startServer() {
   /* ------------------------------ WebSocket ------------------------------- */
 
   wss.on("connection", (ws) => {
+    metrics.wsConnections += 1;
     // Marca vivo no handshake; o heartbeat global cai o socket se o ping não
     // for respondido (rede morta sem fechamento limpo).
     (ws as any).isAlive = true;
@@ -3280,6 +3407,7 @@ async function startServer() {
     });
 
     ws.on("message", (data) => {
+      metrics.wsMessagesIn += 1;
       try {
         const message = JSON.parse(data.toString());
         const sender = clientMap.get(ws);
@@ -3366,6 +3494,8 @@ async function startServer() {
         if (!sender) return;
 
         if (message.type === "chat_message") {
+          // Fase 18: latência do caminho receber → persistir → fan-out.
+          const receivedAt = Date.now();
           const payload = message.payload || {};
           const chatId = String(payload.chatId || "");
           if (!chatId || !isChatParticipant(chatId, sender)) return;
@@ -3529,6 +3659,7 @@ async function startServer() {
           };
 
           sendToUsers(getChatParticipants(chatId), broadcastMessage);
+          recordBroadcast(receivedAt);
 
           // Chat IA: a mensagem do usuário já foi entregue; agora o servidor
           // pergunta ao Gemini e devolve a resposta como se fosse do bot.

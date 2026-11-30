@@ -80,6 +80,7 @@ import {
   nativeNotifyMessage,
   nativeNotifyCall,
   nativeCancelAll,
+  nativeAppVersion,
   isNative,
 } from "./nativeNotifications";
 import { startRingback, startRingtone, stopRingtones } from "./ringtone";
@@ -93,6 +94,7 @@ import type { LiveServerMessage } from "@google/genai";
 
 import { apiFetch } from "./lib/api";
 import { formatBytes, formatSP } from "./lib/format";
+import { isNewerVersion } from "./lib/version";
 
 // Keep in sync with the server: "~" cannot appear in usernames, so two
 // different user pairs can never share the same direct-chat id.
@@ -6840,26 +6842,51 @@ export default function App() {
   const [contactJoined, setContactJoined] = useState<{ username: string; avatar?: string } | null>(
     null,
   );
-  // Fase 4: oferta do app Android (InstantBR) — só em navegador Android e
-  // nunca dentro do próprio app nativo. "snooze" guarda o "depois" (7 dias)
-  // e "installed" evita oferecer de novo depois do download.
-  const [apkInfo, setApkInfo] = useState<{ version: string; size: number } | null>(null);
+  // Fase 4/18: oferta do app Android (InstantBR). No navegador Android
+  // oferece a instalação (some após o download ou por 7 dias no "depois").
+  // Dentro do app nativo compara a versão instalada com a do servidor e
+  // oferece "Atualizar" quando o APK publicado é mais novo (snooze de 1 dia).
+  const [apkInfo, setApkInfo] = useState<{
+    version: string;
+    size: number;
+    /** true = atualização do app instalado; false = instalação no navegador. */
+    update: boolean;
+  } | null>(null);
   useEffect(() => {
-    if (!currentUser || !isAndroidWeb()) return;
+    if (!currentUser) return;
+    const web = isAndroidWeb();
+    const native = isNative();
+    if (!web && !native) return;
     try {
-      if (localStorage.getItem("instantbr.apk.installed")) return;
-      const snooze = Number(localStorage.getItem("instantbr.apk.snooze") || 0);
-      if (snooze && Date.now() - snooze < 7 * 86_400_000) return;
+      if (web) {
+        if (localStorage.getItem("instantbr.apk.installed")) return;
+        const snooze = Number(localStorage.getItem("instantbr.apk.snooze") || 0);
+        if (snooze && Date.now() - snooze < 7 * 86_400_000) return;
+      } else {
+        const snooze = Number(localStorage.getItem("instantbr.apk.updateSnooze") || 0);
+        if (snooze && Date.now() - snooze < 86_400_000) return;
+      }
     } catch {
       return;
     }
     let alive = true;
-    fetch("/api/app/info")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (alive && d?.available) setApkInfo({ version: d.version, size: d.size });
-      })
-      .catch(() => {});
+    Promise.all([
+      fetch("/api/app/info")
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      native ? nativeAppVersion() : Promise.resolve(null),
+    ]).then(([d, installed]) => {
+      if (!alive || !d?.available) return;
+      if (!native) {
+        setApkInfo({ version: d.version, size: d.size, update: false });
+        return;
+      }
+      // Sem plugin/versão desconhecida (APK antigo) também oferece atualizar:
+      // é o caminho para o usuário receber o build com detecção nativa.
+      if (!installed || isNewerVersion(d.version, installed)) {
+        setApkInfo({ version: d.version, size: d.size, update: true });
+      }
+    });
     return () => {
       alive = false;
     };
@@ -9703,8 +9730,9 @@ export default function App() {
           </div>
         )}
 
-        {/* Fase 4: faixa "instale o app InstantBR" — só em navegador Android,
-            no topo para não cobrir o compositor nem o teclado. */}
+        {/* Fase 4/18: faixa do app InstantBR — instalação no navegador Android
+            ou atualização quando o APK publicado é mais novo que o instalado.
+            No topo para não cobrir o compositor nem o teclado. */}
         {apkInfo && (
           <motion.div
             initial={{ y: -56, opacity: 0 }}
@@ -9714,15 +9742,18 @@ export default function App() {
           >
             <div className="flex items-center gap-2.5 px-3 py-2.5 max-w-3xl mx-auto">
               <div className="w-9 h-9 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
-                <Smartphone size={18} />
+                {apkInfo.update ? <Download size={18} /> : <Smartphone size={18} />}
               </div>
               <div className="min-w-0 flex-1">
                 <p className="text-[13px] font-semibold leading-tight truncate">
-                  Instale o InstantBR no seu celular
+                  {apkInfo.update
+                    ? `Atualize o InstantBR para v${apkInfo.version}`
+                    : "Instale o InstantBR no seu celular"}
                 </p>
                 <p className="text-[11px] text-white/75 truncate">
-                  App nativo · v{apkInfo.version} · {formatBytes(apkInfo.size)} · notificações
-                  sempre ativas
+                  {apkInfo.update
+                    ? `Nova versão · ${formatBytes(apkInfo.size)} · baixe e instale por cima`
+                    : `App nativo · v${apkInfo.version} · ${formatBytes(apkInfo.size)} · notificações sempre ativas`}
                 </p>
               </div>
               <a
@@ -9730,18 +9761,28 @@ export default function App() {
                 download
                 onClick={() => {
                   try {
-                    localStorage.setItem("instantbr.apk.installed", String(Date.now()));
+                    if (apkInfo.update) {
+                      // Não marca como instalado: só o APK novo (com
+                      // @capacitor/app) confirma a versão. Evita reaparecer
+                      // por 1 dia caso a instalação não seja concluída.
+                      localStorage.setItem("instantbr.apk.updateSnooze", String(Date.now()));
+                    } else {
+                      localStorage.setItem("instantbr.apk.installed", String(Date.now()));
+                    }
                   } catch {}
                   setApkInfo(null);
                 }}
                 className="shrink-0 bg-white text-emerald-700 text-xs font-bold px-3.5 py-2 rounded-lg hover:bg-emerald-50 transition-colors"
               >
-                Instalar
+                {apkInfo.update ? "Atualizar" : "Instalar"}
               </a>
               <button
                 onClick={() => {
                   try {
-                    localStorage.setItem("instantbr.apk.snooze", String(Date.now()));
+                    localStorage.setItem(
+                      apkInfo.update ? "instantbr.apk.updateSnooze" : "instantbr.apk.snooze",
+                      String(Date.now()),
+                    );
                   } catch {}
                   setApkInfo(null);
                 }}
