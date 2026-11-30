@@ -266,6 +266,7 @@ const main = async () => {
     ["POST", `/api/admin/users/${member}/password`, { newPassword: "x" }],
     ["GET", "/api/admin/messages", undefined],
     ["DELETE", "/api/admin/messages/1", undefined],
+    ["DELETE", `/api/admin/users/${guest}`, undefined],
   ];
   for (const [method, url, body] of adminBattery) {
     const r = await req(url, { method, token: tokens[admin], body });
@@ -1393,6 +1394,84 @@ const main = async () => {
     await apk.body?.cancel();
   } catch (err) {
     check("F4: app Android", false, err.message);
+  }
+
+  /* ---------------- F13: administração — excluir conta do sistema --------- */
+  try {
+    // Não existe admin global fixo na suíte: promove o `guest` direto no
+    // banco só para exercitar o endpoint e restaura o papel no final.
+    const { default: Database } = await import("better-sqlite3");
+    const db = new Database("chat.db");
+    db.prepare("UPDATE users SET role = 'admin' WHERE username = ?").run(guest);
+    // O fluxo de 2FA revoga sessões ao desativar: renova o token já como admin.
+    const relogin = await req("/api/login", {
+      method: "POST",
+      body: { username: guest, password: "senha-teste-123" },
+    });
+    const adminToken = relogin.data?.token;
+    check("F13: admin reloga com o novo papel", !!adminToken, String(relogin.status));
+
+    const victim = `del_${suffix}`;
+    const regVictim = await req("/api/register", {
+      method: "POST",
+      body: { username: victim, password: "senha-teste-123" },
+    });
+    check("F13: conta descartável criada", regVictim.status === 200, String(regVictim.status));
+
+    const selfDel = await req(`/api/admin/users/${guest}`, {
+      method: "DELETE",
+      token: adminToken,
+    });
+    check(
+      "F13: admin não exclui a própria conta => 400",
+      selfDel.status === 400,
+      String(selfDel.status),
+    );
+
+    const del = await req(`/api/admin/users/${victim}`, {
+      method: "DELETE",
+      token: adminToken,
+    });
+    check("F13: admin exclui conta => 200", del.status === 200, String(del.status));
+
+    const list = await req("/api/admin/users", { token: adminToken });
+    check(
+      "F13: conta excluída some da lista",
+      list.status === 200 && !list.data.some((u) => u.username === victim),
+      JSON.stringify(list.status),
+    );
+    const loginVictim = await req("/api/login", {
+      method: "POST",
+      body: { username: victim, password: "senha-teste-123" },
+    });
+    check(
+      "F13: login da conta excluída => 401",
+      loginVictim.status === 401,
+      String(loginVictim.status),
+    );
+
+    const protectedAdmin = `adm_${suffix}`;
+    await req("/api/register", {
+      method: "POST",
+      body: { username: protectedAdmin, password: "senha-teste-123" },
+    });
+    db.prepare("UPDATE users SET role = 'admin' WHERE username = ?").run(protectedAdmin);
+    const delAdmin = await req(`/api/admin/users/${protectedAdmin}`, {
+      method: "DELETE",
+      token: adminToken,
+    });
+    check(
+      "F13: admin protegido não é excluído => 400",
+      delAdmin.status === 400,
+      String(delAdmin.status),
+    );
+    db.prepare("UPDATE users SET role = 'user' WHERE username IN (?, ?)").run(
+      protectedAdmin,
+      guest,
+    );
+    db.prepare("DELETE FROM users WHERE username = ?").run(protectedAdmin);
+  } catch (err) {
+    check("F13: exclusão de conta pelo admin", false, err.message);
   }
 
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);

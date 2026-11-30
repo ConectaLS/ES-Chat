@@ -2978,6 +2978,152 @@ async function startServer() {
     res.json({ success: true });
   });
 
+  // Exclusão definitiva de conta (LGPD/administração). Diferente do ban, que
+  // só bloqueia o login: aqui some tudo — mensagens, grupos, DMs, contatos,
+  // sessões, códigos de recuperação, status e chamadas. Admins precisam ser
+  // rebaixados antes (evita apagar o último admin por engano).
+  app.delete("/api/admin/users/:username", requireAdmin, (req, res) => {
+    const target = String(req.params.username || "");
+    const me = getAuthUser(req).username;
+    const row = db.prepare("SELECT username, role FROM users WHERE username = ?").get(target) as
+      { username: string; role: string } | undefined;
+    if (!row) return res.status(404).json({ error: "Usuário não encontrado" });
+    if (target === me) {
+      return res.status(400).json({ error: "Você não pode excluir a própria conta" });
+    }
+    if (row.role === "admin") {
+      return res.status(400).json({ error: "Rebaixe o administrador antes de excluí-lo" });
+    }
+
+    const affectedChats = new Set<string>();
+    const updatedGroups: { chatId: string; previous: string[]; members: any[] }[] = [];
+    const deletedGroups: { chatId: string; previous: string[] }[] = [];
+
+    const purgeChatRows = (chatId: string) => {
+      db.prepare(
+        "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
+      db.prepare(
+        "DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
+      db.prepare(
+        "DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?)",
+      ).run(chatId);
+      db.prepare("DELETE FROM messages WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chat_clears WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chat_hidden WHERE chat_id = ?").run(chatId);
+      db.prepare("DELETE FROM chats WHERE id = ?").run(chatId);
+    };
+
+    db.transaction(() => {
+      // Grupos: sai de todos (redistribui admin se era o único); grupos que
+      // ficarem vazios desaparecem com o histórico.
+      const groups = db
+        .prepare("SELECT chat_id FROM chat_members WHERE username = ?")
+        .all(target) as any[];
+      for (const { chat_id } of groups) {
+        const previous = getChatParticipants(chat_id);
+        db.prepare("DELETE FROM chat_members WHERE chat_id = ? AND username = ?").run(
+          chat_id,
+          target,
+        );
+        ensureGroupAdmin(chat_id);
+        const members = groupMembers(chat_id);
+        if (members.length === 0) {
+          purgeChatRows(chat_id);
+          deletedGroups.push({ chatId: chat_id, previous });
+        } else {
+          updatedGroups.push({ chatId: chat_id, previous, members });
+        }
+        affectedChats.add(chat_id);
+      }
+
+      // Conversas diretas com o usuário somem dos dois lados.
+      for (const chatId of chatIdsFor(target)) {
+        if (isGroup(chatId)) continue;
+        purgeChatRows(chatId);
+        affectedChats.add(chatId);
+      }
+
+      // Mensagens enviadas por ele em qualquer conversa.
+      const sentIn = db
+        .prepare("SELECT DISTINCT chat_id FROM messages WHERE sender = ?")
+        .all(target) as any[];
+      for (const { chat_id } of sentIn) affectedChats.add(chat_id);
+      db.prepare(
+        "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE sender = ?)",
+      ).run(target);
+      db.prepare(
+        "DELETE FROM poll_votes WHERE message_id IN (SELECT id FROM messages WHERE sender = ?)",
+      ).run(target);
+      db.prepare(
+        "DELETE FROM message_reads WHERE message_id IN (SELECT id FROM messages WHERE sender = ?)",
+      ).run(target);
+      db.prepare("DELETE FROM messages WHERE sender = ?").run(target);
+
+      // Referências e dados pessoais.
+      db.prepare("DELETE FROM reactions WHERE user_id = ?").run(target);
+      db.prepare("DELETE FROM poll_votes WHERE username = ?").run(target);
+      db.prepare("DELETE FROM message_reads WHERE username = ?").run(target);
+      db.prepare("DELETE FROM contacts WHERE owner = ? OR contact_username = ?").run(
+        target,
+        target,
+      );
+      db.prepare("DELETE FROM chat_clears WHERE username = ?").run(target);
+      db.prepare("DELETE FROM chat_hidden WHERE username = ?").run(target);
+      db.prepare("DELETE FROM calls WHERE caller = ? OR callee = ?").run(target, target);
+      db.prepare("DELETE FROM sessions WHERE username = ?").run(target);
+      db.prepare("DELETE FROM recovery_codes WHERE username = ?").run(target);
+      db.prepare("DELETE FROM quick_replies WHERE username = ?").run(target);
+      db.prepare(
+        `DELETE FROM status_views WHERE viewer = ?
+         OR status_id IN (SELECT id FROM statuses WHERE username = ?)`,
+      ).run(target, target);
+      db.prepare("DELETE FROM statuses WHERE username = ?").run(target);
+      db.prepare("DELETE FROM chat_members WHERE username = ?").run(target);
+      db.prepare("DELETE FROM users WHERE username = ?").run(target);
+
+      // Preview das conversas que perderam a última mensagem.
+      for (const chatId of affectedChats) {
+        const last = db
+          .prepare(
+            `SELECT content, type, is_deleted FROM messages
+             WHERE chat_id = ? AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY datetime(timestamp) DESC, id DESC LIMIT 1`,
+          )
+          .get(chatId, nowIso()) as any;
+        db.prepare("UPDATE chats SET last_message = ? WHERE id = ?").run(
+          last ? messagePreview(last) : "",
+          chatId,
+        );
+      }
+    })();
+
+    // Derruba sockets ativos antes de avisar os clientes.
+    for (const [sock, name] of clientMap.entries()) {
+      if (name === target) sock.terminate();
+    }
+    for (const g of updatedGroups) {
+      notifyGroup(
+        g.chatId,
+        {
+          type: "group_updated",
+          payload: { chatId: g.chatId, members: g.members, memberCount: g.members.length },
+        },
+        g.previous,
+      );
+    }
+    for (const g of deletedGroups) {
+      sendToUsers(g.previous, { type: "group_deleted", payload: { chatId: g.chatId } });
+    }
+    broadcastAll({
+      type: "user_deleted",
+      payload: { username: target, chatIds: [...affectedChats] },
+    });
+    audit(me, "user_delete", { target, ip: clientIp(req) });
+    res.json({ success: true, deleted: target });
+  });
+
   app.get("/api/admin/messages", requireAdmin, (_req, res) => {
     const rows = db
       .prepare(

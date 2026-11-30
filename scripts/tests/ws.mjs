@@ -626,6 +626,52 @@ const main = async () => {
     JSON.stringify(ev && ev.payload && ev.payload.expiresAt),
   );
 
+  // F6. TTL escolhido pelo cliente (1 min) é respeitado no expiresAt
+  memberWs.events.length = 0;
+  const beforeTtl = Date.now();
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: {
+        chatId: msgGroupId,
+        content: "some em 1 minuto",
+        type: "text",
+        ephemeral: true,
+        ephemeralTtl: 60,
+      },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  const ttlMs = ev ? Date.parse(ev.payload.expiresAt) - beforeTtl : -1;
+  check(
+    "F6: ephemeralTtl=60 gera expiresAt ~1 min",
+    !!ev && ttlMs > 50_000 && ttlMs < 70_000,
+    JSON.stringify({ ttlMs, expiresAt: ev && ev.payload.expiresAt }),
+  );
+
+  // F6. TTL fora da whitelist cai no default de 24h
+  memberWs.events.length = 0;
+  const beforeDefault = Date.now();
+  adminWs.ws.send(
+    JSON.stringify({
+      type: "chat_message",
+      payload: {
+        chatId: msgGroupId,
+        content: "ttl inválido",
+        type: "text",
+        ephemeral: true,
+        ephemeralTtl: 42,
+      },
+    }),
+  );
+  ev = await waitFor(memberWs.events, "chat_message");
+  const defMs = ev ? Date.parse(ev.payload.expiresAt) - beforeDefault : -1;
+  check(
+    "F6: ephemeralTtl inválido cai no default de 24h",
+    !!ev && defMs > 86_000_000 && defMs < 87_000_000,
+    JSON.stringify({ defMs }),
+  );
+
   // F6. apagar o chat da IA limpa o histórico e não quebra a participação
   memberWs.events.length = 0;
   memberWs.ws.send(JSON.stringify({ type: "delete_chat", payload: { chatId: "gemini" } }));
