@@ -286,6 +286,8 @@ addColumn("ALTER TABLE users ADD COLUMN phone TEXT");
 addColumn("ALTER TABLE users ADD COLUMN cover TEXT");
 addColumn("ALTER TABLE users ADD COLUMN hide_last_seen INTEGER DEFAULT 0");
 addColumn("ALTER TABLE users ADD COLUMN hide_online INTEGER DEFAULT 0");
+// Fase 17: preferências visuais (tema, acento, fonte, densidade, idioma).
+addColumn("ALTER TABLE users ADD COLUMN preferences TEXT");
 // Fase 3: descrição, link de convite e "só admins enviam" no grupo.
 addColumn("ALTER TABLE chats ADD COLUMN about TEXT");
 addColumn("ALTER TABLE chats ADD COLUMN invite_code TEXT");
@@ -758,6 +760,36 @@ function chatIdsFor(username: string): string[] {
   return [...new Set([...dmIds, ...groupIds])];
 }
 
+/* ---------------------- Preferências visuais (Fase 17) -------------------- */
+const PREFERENCE_VALUES: Record<string, string[]> = {
+  theme: ["light", "dark"],
+  accent: ["emerald", "blue", "violet", "rose"],
+  fontSize: ["sm", "md", "lg"],
+  density: ["comfortable", "compact"],
+  language: ["pt", "en", "es"],
+};
+
+// Só chaves e valores conhecidos entram no banco: o cliente pode mandar lixo.
+function sanitizePreferences(raw: any): Record<string, string> {
+  const next: Record<string, string> = {};
+  if (!raw || typeof raw !== "object") return next;
+  for (const [key, allowed] of Object.entries(PREFERENCE_VALUES)) {
+    const value = raw[key];
+    if (typeof value === "string" && allowed.includes(value)) next[key] = value;
+  }
+  return next;
+}
+
+function parsePreferences(raw: any): Record<string, string> | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed = sanitizePreferences(JSON.parse(raw));
+    return Object.keys(parsed).length ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function friendsOf(username: string): string[] {
   return allUsernames().filter(
     (u) =>
@@ -849,7 +881,7 @@ const requireAuth: express.RequestHandler = (req, res, next) => {
     }
     const user = db
       .prepare(
-        "SELECT id, username, avatar, bio, dob, phone, cover, hide_last_seen, hide_online, is_online, last_seen, role, banned, totp_enabled FROM users WHERE username = ?",
+        "SELECT id, username, avatar, bio, dob, phone, cover, hide_last_seen, hide_online, is_online, last_seen, role, banned, totp_enabled, preferences FROM users WHERE username = ?",
       )
       .get(payload.username) as any;
     if (!user) throw new Error("User not found");
@@ -1028,6 +1060,9 @@ async function startServer() {
   );
 
   const clientMap = new Map<WebSocket, string>();
+  // Usernames banidos que já tiveram a presença offline emitida: o close do
+  // socket derrubado pelo ban não deve repetir o mesmo evento.
+  const wasBanned = new Set<string>();
 
   // Fase 18: cada frame enviado conta em wsMessagesOut; o fan-out de mensagem
   // do chat também alimenta a latência média (persistir → enviar).
@@ -1068,6 +1103,66 @@ async function startServer() {
         metrics.wsMessagesOut += 1;
       }
     }
+  };
+
+  /* ------------------------- Presença (Fase 17) --------------------------- */
+  // O payload é sempre explícito (`isOnline` e `lastSeen` presentes): antes, o
+  // evento de conexão mandava `lastSeen: undefined` e o cliente ficava com o
+  // valor antigo. Privacidade é aplicada aqui, nunca no cliente.
+  const presencePayload = (username: string) => {
+    const row = db
+      .prepare(
+        "SELECT is_online, last_seen, hide_online, hide_last_seen FROM users WHERE username = ?",
+      )
+      .get(username) as any;
+    return {
+      userId: username,
+      isOnline: row?.hide_online ? false : !!row?.is_online,
+      lastSeen: row?.hide_last_seen ? null : row?.last_seen || null,
+    };
+  };
+
+  // Quem precisa saber da presença: contatos mútuos, membros dos mesmos grupos
+  // e quem já trocou DM. Evita broadcastAll (privacidade e tráfego inútil).
+  const presenceAudience = (username: string): string[] => {
+    const audience = new Set<string>();
+    const groups = db
+      .prepare("SELECT chat_id FROM chat_members WHERE username = ?")
+      .all(username) as any[];
+    for (const group of groups) {
+      for (const member of groupMembers(group.chat_id)) audience.add(member.username);
+    }
+    const dms = db
+      .prepare("SELECT DISTINCT chat_id FROM messages WHERE chat_id LIKE 'dm-%'")
+      .all() as any[];
+    for (const dm of dms) {
+      const participants = getChatParticipants(dm.chat_id);
+      if (participants.includes(username)) participants.forEach((p) => audience.add(p));
+    }
+    const user = db.prepare("SELECT phone FROM users WHERE username = ?").get(username) as any;
+    const owners = db
+      .prepare(
+        `SELECT DISTINCT owner FROM contacts
+         WHERE contact_username = ? OR (? != '' AND contact_phone = ?)`,
+      )
+      .all(username, user?.phone || "", user?.phone || "") as any[];
+    for (const owner of owners) audience.add(owner.owner);
+    const saved = db
+      .prepare(
+        "SELECT DISTINCT contact_username FROM contacts WHERE owner = ? AND contact_username IS NOT NULL",
+      )
+      .all(username) as any[];
+    for (const row of saved) audience.add(row.contact_username);
+    audience.delete(username);
+    return [...audience];
+  };
+
+  const broadcastPresence = (username: string) => {
+    if (!username) return;
+    sendToUsers(presenceAudience(username), {
+      type: "user_status",
+      payload: presencePayload(username),
+    });
   };
 
   /* --------------------------- Chat IA (Gemini) ---------------------------- */
@@ -1195,7 +1290,7 @@ async function startServer() {
 
       const sid = createSession(username, req);
       const token = signToken({ id, username, avatar }, sid);
-      const user = { id, username, avatar, bio: "" };
+      const user = { id, username, avatar, bio: "", isOnline: false, lastSeen: null };
       audit(username, "register", { ip: clientIp(req) });
 
       broadcastAll({ type: "new_user", payload: user });
@@ -1753,6 +1848,11 @@ async function startServer() {
     res.json({ success: true });
   });
 
+  app.get("/api/user/preferences", (req, res) => {
+    const user = getAuthUser(req);
+    res.json({ preferences: parsePreferences(user.preferences) });
+  });
+
   app.get("/api/user/:username", (req, res) => {
     const user = db
       .prepare(
@@ -1826,6 +1926,12 @@ async function startServer() {
       newHideOnline,
       authUser.username,
     );
+
+    // Fase 17: mudar a privacidade precisa reemitir a presença na hora; antes,
+    // os contatos seguiam vendo "online"/"visto há X" até a próxima conexão.
+    if (newHideLastSeen !== current.hide_last_seen || newHideOnline !== current.hide_online) {
+      broadcastPresence(authUser.username);
+    }
 
     const updated = db
       .prepare(
@@ -2903,9 +3009,28 @@ async function startServer() {
       lastSeen: user.last_seen || null,
       hideLastSeen: !!user.hide_last_seen,
       hideOnline: !!user.hide_online,
+      preferences: parsePreferences(user.preferences),
       twoFactorEnabled: !!user.totp_enabled,
       recoveryCodesRemaining: user.totp_enabled ? countRecoveryCodes(user.username) : 0,
     });
+  });
+
+  // Preferências visuais (tema/acento/fonte/densidade/idioma). Ficam na conta
+  // para acompanhar o usuário entre navegador e app; validados por whitelist.
+  app.put("/api/user/preferences", (req, res) => {
+    const authUser = getAuthUser(req);
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      return res.status(400).json({ error: "Preferências inválidas" });
+    }
+    const next = sanitizePreferences(req.body);
+    if (!Object.keys(next).length) {
+      return res.status(400).json({ error: "Preferências inválidas" });
+    }
+    db.prepare("UPDATE users SET preferences = ? WHERE username = ?").run(
+      JSON.stringify(next),
+      authUser.username,
+    );
+    res.json({ success: true, preferences: next });
   });
 
   app.get("/api/admin/stats", requireAdmin, (_req, res) => {
@@ -3069,17 +3194,10 @@ async function startServer() {
       if (name === target) sock.terminate();
     }
     if (banned) {
-      const priv = db
-        .prepare("SELECT hide_online, hide_last_seen FROM users WHERE username = ?")
-        .get(target) as any;
-      broadcastAll({
-        type: "user_status",
-        payload: {
-          userId: target,
-          isOnline: false,
-          lastSeen: priv?.hide_last_seen ? null : lastSeen,
-        },
-      });
+      // Emite a presença já com is_online=0/last_seen atual e marca para o
+      // handler de close não duplicar o evento.
+      wasBanned.add(target);
+      broadcastPresence(target);
     }
     audit(me, banned ? "user_ban" : "user_unban", { target, ip: clientIp(req) });
     res.json({ success: true, banned });
@@ -3475,17 +3593,7 @@ async function startServer() {
             }
 
             // Presença mascarada pelas preferências de privacidade do usuário.
-            const priv = db
-              .prepare("SELECT hide_online, hide_last_seen FROM users WHERE username = ?")
-              .get(username) as any;
-            broadcastAll({
-              type: "user_status",
-              payload: {
-                userId: username,
-                isOnline: priv?.hide_online ? false : true,
-                lastSeen: priv?.hide_last_seen ? null : undefined,
-              },
-            });
+            broadcastPresence(username);
           }
 
           return;
@@ -4066,17 +4174,12 @@ async function startServer() {
           lastSeen,
           userId,
         );
-        const priv = db
-          .prepare("SELECT hide_online, hide_last_seen FROM users WHERE username = ?")
-          .get(userId) as any;
-        broadcastAll({
-          type: "user_status",
-          payload: {
-            userId,
-            isOnline: false,
-            lastSeen: priv?.hide_last_seen ? null : lastSeen,
-          },
-        });
+        if (wasBanned.has(userId)) {
+          // Ban já emitiu a presença offline; evita evento duplicado.
+          wasBanned.delete(userId);
+        } else {
+          broadcastPresence(userId);
+        }
       }
     });
   });

@@ -95,6 +95,9 @@ import type { LiveServerMessage } from "@google/genai";
 import { apiFetch } from "./lib/api";
 import { formatBytes, formatSP } from "./lib/format";
 import { isNewerVersion } from "./lib/version";
+import { formatLastSeen } from "./lib/time";
+import { useT, LANGUAGES } from "./lib/i18n";
+import { useAppearance, hydrateAppearance, updateAppearance, ACCENTS } from "./lib/appearance";
 
 // Keep in sync with the server: "~" cannot appear in usernames, so two
 // different user pairs can never share the same direct-chat id.
@@ -288,6 +291,7 @@ const ChatList = ({
   onCallsClick: () => void;
   onTextStatus: (caption: string) => void;
 }) => {
+  const t = useT();
   const [searchQuery, setSearchQuery] = useState("");
   const statusFileInputRef = useRef<HTMLInputElement>(null);
   const [statusPreviewFile, setStatusPreviewFile] = useState<File | null>(null);
@@ -351,18 +355,14 @@ const ChatList = ({
         <div className="flex items-center gap-0.5 sm:gap-2 shrink-0 text-gray-500">
           <button
             onClick={onNewChatClick}
-            title="Nova Conversa"
+            title={t("sidebar.newChat")}
             className="hover:text-emerald-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
           >
             <MessageSquarePlus size={20} />
           </button>
           <button
             onClick={onToggleNotifications}
-            title={
-              notificationsEnabled
-                ? "Notificações ativadas (clique para desativar)"
-                : "Notificações desativadas (clique para ativar)"
-            }
+            title={t(notificationsEnabled ? "sidebar.notificationsOn" : "sidebar.notificationsOff")}
             className={cn(
               "transition-colors p-1.5 rounded-full hover:bg-gray-200",
               notificationsEnabled ? "hover:text-emerald-500" : "text-gray-400",
@@ -372,21 +372,21 @@ const ChatList = ({
           </button>
           <button
             onClick={onCreateGroup}
-            title="Novo Grupo"
+            title={t("sidebar.newGroup")}
             className="hover:text-emerald-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
           >
             <Users size={20} />
           </button>
           <button
             onClick={onBroadcastClick}
-            title="Broadcast (mensagem para várias conversas)"
+            title={t("sidebar.broadcast")}
             className="hover:text-emerald-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
           >
             <Megaphone size={20} />
           </button>
           <button
             onClick={onCallsClick}
-            title="Chamadas"
+            title={t("sidebar.calls")}
             className="hover:text-emerald-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
           >
             <Phone size={20} />
@@ -394,7 +394,7 @@ const ChatList = ({
           {currentUser?.role === "admin" && (
             <button
               onClick={onAdminClick}
-              title="Painel Administrativo"
+              title={t("sidebar.admin")}
               className="hover:text-emerald-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
             >
               <Shield size={20} />
@@ -402,7 +402,7 @@ const ChatList = ({
           )}
           <button
             onClick={onLogout}
-            title="Sair"
+            title={t("sidebar.logout")}
             className="hover:text-red-500 transition-colors p-1.5 rounded-full hover:bg-gray-200"
           >
             <LogOut size={20} />
@@ -455,17 +455,17 @@ const ChatList = ({
               <Plus size={10} className="text-white" />
             </div>
           </div>
-          <span className="text-xs text-gray-500 font-medium">Meu Status</span>
+          <span className="text-xs text-gray-500 font-medium">{t("sidebar.myStatus")}</span>
         </div>
         <button
           className="flex flex-col items-center shrink-0 cursor-pointer"
-          title="Publicar status de texto"
+          title={t("sidebar.textStatusTitle")}
           onClick={() => setShowTextStatus(true)}
         >
           <div className="w-14 h-14 rounded-full border-2 border-dashed border-emerald-500 flex items-center justify-center mb-1 bg-emerald-50 dark:bg-emerald-950">
             <span className="text-emerald-600 dark:text-emerald-400 font-bold text-lg">Aa</span>
           </div>
-          <span className="text-xs text-gray-500 font-medium">Texto</span>
+          <span className="text-xs text-gray-500 font-medium">{t("sidebar.text")}</span>
         </button>
         {Object.entries(groupedStatuses).map(([username, userStatuses]) => {
           // Anel verde = tem status não visto; cinza = já assistiu todos.
@@ -540,7 +540,7 @@ const ChatList = ({
               <div className="p-4 bg-white flex items-center gap-3">
                 <input
                   type="text"
-                  placeholder="Adicione uma legenda..."
+                  placeholder={t("sidebar.statusPlaceholder")}
                   className="flex-1 bg-gray-100 border-none rounded-full px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
                   value={statusCaption}
                   onChange={(e) => setStatusCaption(e.target.value)}
@@ -594,7 +594,7 @@ const ChatList = ({
                 onChange={(e) => setTextStatus(e.target.value.slice(0, 500))}
                 rows={5}
                 autoFocus
-                placeholder="Escreva seu status..."
+                placeholder={t("sidebar.textStatusPlaceholder")}
                 className="w-full bg-white/15 border border-white/25 rounded-xl px-4 py-3 text-white placeholder-white/50 resize-none focus:outline-none focus:ring-2 focus:ring-white/40 text-lg"
               />
               <div className="flex items-center justify-between">
@@ -608,7 +608,7 @@ const ChatList = ({
                   }}
                   className="bg-white text-emerald-700 font-bold px-5 py-2 rounded-full hover:bg-emerald-50 transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2"
                 >
-                  <Send size={16} /> Publicar
+                  <Send size={16} /> {t("sidebar.publish")}
                 </button>
               </div>
             </div>
@@ -622,7 +622,7 @@ const ChatList = ({
           <Search size={18} className="text-gray-400 mr-2" />
           <input
             type="text"
-            placeholder="Pesquisar ou iniciar nova conversa"
+            placeholder={t("sidebar.searchPlaceholder")}
             className="bg-transparent border-none outline-none text-sm w-full"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -688,7 +688,7 @@ const ChatList = ({
                 <div className="flex items-center justify-between gap-1 mt-0.5">
                   {typingStatus[chat.id] ? (
                     <span className="text-xs text-emerald-500 font-medium italic">
-                      digitando...
+                      {t("common.typing")}
                     </span>
                   ) : (
                     <p
@@ -703,7 +703,7 @@ const ChatList = ({
                     </p>
                   )}
                   {mutedChats.includes(chat.id) && (
-                    <span title="Notificações silenciadas" className="shrink-0 flex items-center">
+                    <span title={t("sidebar.muted")} className="shrink-0 flex items-center">
                       <BellOff size={13} className="text-gray-400" />
                     </span>
                   )}
@@ -719,7 +719,7 @@ const ChatList = ({
         ) : (
           <div className="flex flex-col items-center justify-center h-full text-gray-400 p-4 text-center">
             <Search size={48} className="mb-4 opacity-20" />
-            <p className="text-sm">Nenhuma conversa encontrada para "{searchQuery}"</p>
+            <p className="text-sm">{t("sidebar.empty", { term: searchQuery })}</p>
           </div>
         )}
       </div>
@@ -1045,6 +1045,7 @@ const ChatWindow = ({
   isGeminiChat,
   isTyping,
   currentUser,
+  presence,
   onDeleteMessage,
   onEditMessage,
   onPinMessage,
@@ -1079,6 +1080,8 @@ const ChatWindow = ({
   isGeminiChat: boolean;
   isTyping: boolean;
   currentUser: any;
+  /** Fase 17: presença ao vivo por usuário (cabeçalho, contato e grupos). */
+  presence: Record<string, { isOnline?: boolean; lastSeen?: string | null }>;
   onDeleteMessage: (id: number) => void;
   onEditMessage: (id: number, content: string) => void;
   onPinMessage: (id: number, pinned: boolean) => void;
@@ -1102,22 +1105,18 @@ const ChatWindow = ({
   /** Busca server-side (FTS5) — os resultados entram em `messages`. */
   onSearchServer?: (q: string) => Promise<void> | void;
 }) => {
-  const [isDarkMode, setIsDarkMode] = useState(() => {
-    try {
-      return localStorage.getItem("chat_theme") === "dark";
-    } catch {
-      return false;
-    }
-  });
-
-  // Persiste a escolha e espalha a classe .dark para as superfícies que usam a
-  // variante `dark:` do Tailwind (sidebar, login, modais).
-  useEffect(() => {
-    try {
-      localStorage.setItem("chat_theme", isDarkMode ? "dark" : "light");
-    } catch {}
-    document.documentElement.classList.toggle("dark", isDarkMode);
-  }, [isDarkMode]);
+  const t = useT();
+  // Fase 17: o tema vem do store global (o mesmo do modal de perfil e da tela
+  // de login), em vez de um estado local que só existia aqui.
+  const { theme, language } = useAppearance();
+  const isDarkMode = theme === "dark";
+  const setDarkMode = (dark: boolean) => updateAppearance({ theme: dark ? "dark" : "light" });
+  // Presença ao vivo: o evento de status pode chegar depois do carregamento da
+  // lista de chats, então ele tem prioridade sobre o valor congelado.
+  const livePresence = chat ? presence[chat.name] : undefined;
+  const isChatOnline = livePresence ? !!livePresence.isOnline : !!chat?.isOnline;
+  const chatLastSeen = livePresence ? livePresence.lastSeen : chat?.lastSeen;
+  const lastSeenLabel = formatLastSeen(chatLastSeen, language);
   const [input, setInput] = useState("");
   const [showEmoji, setShowEmoji] = useState(false);
   const [showAttach, setShowAttach] = useState(false);
@@ -1211,6 +1210,11 @@ const ChatWindow = ({
   const [gifError, setGifError] = useState("");
   const [isContactInfoOpen, setIsContactInfoOpen] = useState(false);
   const [contactInfo, setContactInfo] = useState<any>(null);
+  const contactIsOnline = livePresence ? !!livePresence.isOnline : !!contactInfo?.isOnline;
+  const contactLastSeenLabel = formatLastSeen(
+    livePresence ? livePresence.lastSeen : contactInfo?.lastSeen,
+    language,
+  );
 
   // Busca real de GIFs no servidor (Wikimedia Commons), com debounce.
   useEffect(() => {
@@ -2288,21 +2292,21 @@ const ChatWindow = ({
               <X size={24} />
             </button>
             <span className="font-bold text-sm sm:text-lg truncate">
-              {selectedMessageIds.length} Selecionado(s)
+              {t("msg.selected", { count: selectedMessageIds.length })}
             </span>
           </div>
           <div className="flex gap-1 sm:gap-2">
             <button
               onClick={() => setIsForwarding(true)}
               className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
-              title="Encaminhar"
+              title={t("msg.forward")}
             >
               <Forward size={24} />
             </button>
             <button
               onClick={handleBulkDelete}
               className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
-              title="Apagar"
+              title={t("msg.delete")}
             >
               <Trash2 size={24} />
             </button>
@@ -2324,7 +2328,7 @@ const ChatWindow = ({
                         exit();
                       }}
                       className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
-                      title="Responder"
+                      title={t("msg.reply")}
                     >
                       <ArrowLeft size={24} className="transform rotate-180" />
                     </button>
@@ -2334,7 +2338,7 @@ const ChatWindow = ({
                         exit();
                       }}
                       className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
-                      title={sel.pinned ? "Desafixar" : "Fixar mensagem"}
+                      title={sel.pinned ? t("msg.unpin") : t("msg.pin")}
                     >
                       {sel.pinned ? <PinOff size={24} /> : <Pin size={24} />}
                     </button>
@@ -2346,7 +2350,7 @@ const ChatWindow = ({
                           exit();
                         }}
                         className="p-1.5 sm:p-2 hover:bg-emerald-600 rounded-full shrink-0"
-                        title="Editar mensagem"
+                        title={t("msg.edit")}
                       >
                         <Pencil size={24} />
                       </button>
@@ -2391,7 +2395,7 @@ const ChatWindow = ({
                   <User className="text-emerald-600" size={20} />
                 )}
               </motion.div>
-              {chat.isOnline && (
+              {isChatOnline && (
                 <motion.div
                   initial={{ scale: 0 }}
                   animate={{ scale: 1 }}
@@ -2420,8 +2424,10 @@ const ChatWindow = ({
                     className="text-xs text-gray-500 font-medium truncate"
                   >
                     {typeof chat.memberCount === "number"
-                      ? `${chat.memberCount} participante${chat.memberCount === 1 ? "" : "s"}`
-                      : "Grupo"}
+                      ? t(chat.memberCount === 1 ? "chat.members" : "chat.membersPlural", {
+                          count: chat.memberCount,
+                        })
+                      : t("chat.group")}
                   </motion.p>
                 ) : isTyping ? (
                   <motion.p
@@ -2431,16 +2437,16 @@ const ChatWindow = ({
                     exit={{ opacity: 0, y: -5 }}
                     className="text-xs text-emerald-600 font-medium italic"
                   >
-                    digitando...
+                    {t("common.typing")}
                   </motion.p>
-                ) : chat.isOnline ? (
+                ) : isChatOnline ? (
                   <motion.p
                     key="online"
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     className="text-xs text-green-600 font-medium"
                   >
-                    Online
+                    {t("common.online")}
                   </motion.p>
                 ) : (
                   <motion.p
@@ -2449,9 +2455,9 @@ const ChatWindow = ({
                     animate={{ opacity: 1 }}
                     className="text-xs text-gray-500 font-medium truncate"
                   >
-                    {chat.lastSeen
-                      ? `Visto por último ${formatSP(new Date(chat.lastSeen), "d 'de' MMM 'às' HH:mm")}`
-                      : "Offline"}
+                    {lastSeenLabel
+                      ? t("chat.lastSeen", { when: lastSeenLabel })
+                      : t("common.offline")}
                   </motion.p>
                 )}
               </AnimatePresence>
@@ -2464,14 +2470,14 @@ const ChatWindow = ({
             )}
           >
             <button
-              onClick={() => setIsDarkMode(!isDarkMode)}
+              onClick={() => setDarkMode(!isDarkMode)}
               className={cn(
                 "p-2 rounded-full transition-colors",
                 isDarkMode
                   ? "hover:bg-gray-700 text-yellow-400"
                   : "hover:bg-gray-200 text-gray-500",
               )}
-              title="Alternar Tema"
+              title={t("chat.toggleTheme")}
             >
               {isDarkMode ? (
                 <svg
@@ -2511,7 +2517,7 @@ const ChatWindow = ({
                   "p-2 rounded-full transition-colors",
                   isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200",
                 )}
-                title="Chamada de Vídeo"
+                title={t("chat.videoCall")}
               >
                 <Video size={20} />
               </button>
@@ -2523,7 +2529,7 @@ const ChatWindow = ({
                   "p-2 rounded-full transition-colors",
                   isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200",
                 )}
-                title="Chamada em grupo"
+                title={t("chat.groupCall")}
               >
                 <Phone size={20} />
               </button>
@@ -2535,7 +2541,7 @@ const ChatWindow = ({
                   "p-2 rounded-full transition-colors",
                   isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200",
                 )}
-                title="Dados do grupo"
+                title={t("chat.groupInfo")}
               >
                 <Users size={20} />
               </button>
@@ -2547,7 +2553,7 @@ const ChatWindow = ({
                   "p-2 rounded-full transition-colors",
                   isDarkMode ? "hover:bg-gray-700" : "hover:bg-gray-200",
                 )}
-                title="Chamada de Voz"
+                title={t("chat.voiceCall")}
               >
                 <Phone size={20} />
               </button>
@@ -2797,14 +2803,14 @@ const ChatWindow = ({
           <div className="flex justify-center py-1">
             {isLoadingOlder ? (
               <span className="text-xs text-gray-400 dark:text-gray-500">
-                Carregando mensagens antigas…
+                {t("common.loading")}
               </span>
             ) : (
               <button
                 onClick={() => void handleLoadOlder()}
                 className="text-xs text-emerald-600 dark:text-emerald-400 hover:underline"
               >
-                Carregar mensagens anteriores
+                {t("chat.older")}
               </button>
             )}
           </div>
@@ -2890,7 +2896,7 @@ const ChatWindow = ({
                       msg.sender === currentUser?.username
                         ? isDarkMode
                           ? "bg-emerald-800 rounded-l-xl rounded-br-xl rounded-tr-none text-gray-100"
-                          : "bg-gradient-to-b from-[#e7ffdb] to-[#dcf8c6] rounded-l-xl rounded-br-xl rounded-tr-none text-gray-900"
+                          : "bg-gradient-to-b from-[var(--accent-50)] to-[var(--accent-100)] rounded-l-xl rounded-br-xl rounded-tr-none text-gray-900"
                         : isDarkMode
                           ? "bg-gray-800 rounded-r-xl rounded-bl-xl rounded-tl-none text-gray-100"
                           : "bg-white rounded-r-xl rounded-bl-xl rounded-tl-none text-gray-900",
@@ -2908,7 +2914,7 @@ const ChatWindow = ({
                               setEditingMessageId(msg.id);
                               setEditDraft(msg.content);
                             }}
-                            title="Editar mensagem"
+                            title={t("msg.edit")}
                           >
                             <Pencil size={14} />
                           </div>
@@ -2919,7 +2925,7 @@ const ChatWindow = ({
                             e.stopPropagation();
                             onDeleteMessage(msg.id);
                           }}
-                          title="Apagar mensagem"
+                          title={t("msg.delete")}
                         >
                           <Trash2 size={14} />
                         </div>
@@ -2940,7 +2946,7 @@ const ChatWindow = ({
                               e.stopPropagation();
                               setReplyingTo(msg);
                             }}
-                            title="Responder"
+                            title={t("msg.reply")}
                           >
                             <ArrowLeft size={14} className="transform rotate-180" />
                           </button>
@@ -2988,7 +2994,7 @@ const ChatWindow = ({
                               e.stopPropagation();
                               onPinMessage(msg.id, !msg.pinned);
                             }}
-                            title={msg.pinned ? "Desafixar" : "Fixar mensagem"}
+                            title={msg.pinned ? t("msg.unpin") : t("msg.pin")}
                           >
                             {msg.pinned ? <PinOff size={14} /> : <Pin size={14} />}
                           </button>
@@ -3024,7 +3030,7 @@ const ChatWindow = ({
                     {msg.forwardedFrom && !msg.isDeleted && (
                       <div className="mb-1 flex items-center gap-1 text-xs italic text-emerald-600 dark:text-emerald-400">
                         <Forward size={12} />
-                        <span>Encaminhada de {msg.forwardedFrom}</span>
+                        <span>{t("chat.forwardedFrom", { name: msg.forwardedFrom })}</span>
                       </div>
                     )}
 
@@ -3035,7 +3041,7 @@ const ChatWindow = ({
                           isDarkMode ? "text-gray-400" : "text-gray-500",
                         )}
                       >
-                        <Trash2 size={14} /> Esta mensagem foi apagada
+                        <Trash2 size={14} /> {t("chat.messageDeleted")}
                       </div>
                     ) : editingMessageId === msg.id ? (
                       <div className="min-w-[220px]" onClick={(e) => e.stopPropagation()}>
@@ -3967,7 +3973,7 @@ const ChatWindow = ({
                 <div className="flex items-center justify-between bg-gray-50 p-2 rounded-lg mb-2 border-l-4 border-emerald-500">
                   <div className="flex-1 min-w-0">
                     <div className="text-xs font-semibold text-emerald-600">
-                      Respondendo a {replyingTo.sender}
+                      {t("chat.replyingTo", { name: replyingTo.sender })}
                     </div>
                     <div className="text-xs text-gray-500 truncate">
                       {messagePreviewText(replyingTo)}
@@ -4080,7 +4086,7 @@ const ChatWindow = ({
                     }
                     if (e.key === "Escape") setMentionQuery(null);
                   }}
-                  placeholder="Digite uma mensagem"
+                  placeholder={t("chat.placeholder")}
                   className={cn(
                     "w-full outline-none text-base resize-none max-h-32 bg-transparent",
                     isDarkMode
@@ -4375,18 +4381,20 @@ const ChatWindow = ({
             exit={{ opacity: 0 }}
             className="fixed inset-0 z-[120] bg-black/50 flex items-center justify-center p-4"
           >
-            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden">
-              <div className="p-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
-                <h3 className="font-semibold text-gray-800">Dados do contato</h3>
+            <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden">
+              <div className="p-4 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center bg-gray-50 dark:bg-gray-900">
+                <h3 className="font-semibold text-gray-800 dark:text-gray-100">
+                  {t("contact.title")}
+                </h3>
                 <button
                   onClick={() => setIsContactInfoOpen(false)}
-                  className="text-gray-500 hover:text-gray-700"
+                  className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
                 >
                   <X size={20} />
                 </button>
               </div>
               <div className="p-4 flex flex-col items-center gap-3">
-                <div className="w-24 h-24 rounded-full overflow-hidden bg-gray-200">
+                <div className="w-24 h-24 rounded-full overflow-hidden bg-gray-200 dark:bg-gray-700">
                   {contactInfo?.avatar ? (
                     <img src={contactInfo.avatar} className="w-full h-full object-cover" />
                   ) : (
@@ -4394,13 +4402,13 @@ const ChatWindow = ({
                   )}
                 </div>
                 <div className="text-center">
-                  <div className="font-semibold text-gray-800">{chat?.name}</div>
-                  <div className="text-xs text-gray-500 mt-1">
-                    {chat?.isOnline
-                      ? "Online"
-                      : contactInfo?.lastSeen
-                        ? `Visto por último ${formatSP(new Date(contactInfo.lastSeen), "d 'de' MMM 'às' HH:mm")}`
-                        : "Offline"}
+                  <div className="font-semibold text-gray-800 dark:text-gray-100">{chat?.name}</div>
+                  <div className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                    {contactIsOnline
+                      ? t("common.online")
+                      : contactLastSeenLabel
+                        ? t("chat.lastSeen", { when: contactLastSeenLabel })
+                        : t("common.offline")}
                   </div>
                 </div>
               </div>
@@ -4922,6 +4930,7 @@ const GroupInfoModal = ({
   onClose,
   chat,
   currentUser,
+  presence,
   onGroupUpdated,
   onGroupRemoved,
 }: {
@@ -4929,6 +4938,7 @@ const GroupInfoModal = ({
   onClose: () => void;
   chat: Chat | null;
   currentUser: any;
+  presence: Record<string, { isOnline?: boolean; lastSeen?: string | null }>;
   onGroupUpdated: (chatId: string, patch: Partial<Chat>) => void;
   onGroupRemoved: (chatId: string) => void;
 }) => {
@@ -5399,6 +5409,7 @@ const GroupInfoModal = ({
             <div className="space-y-1">
               {members.map((member) => {
                 const isMe = member.username === currentUser?.username;
+                const memberOnline = presence[member.username]?.isOnline ?? member.isOnline;
                 return (
                   <div
                     key={member.username}
@@ -5410,7 +5421,7 @@ const GroupInfoModal = ({
                       ) : (
                         <User size={16} className="text-gray-500" />
                       )}
-                      {member.isOnline && (
+                      {memberOnline && (
                         <span className="absolute bottom-0 right-0 w-2.5 h-2.5 bg-green-500 border-2 border-white rounded-full" />
                       )}
                     </div>
@@ -5525,6 +5536,18 @@ const UserProfileModal = ({
   const [pwBusy, setPwBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const coverInputRef = useRef<HTMLInputElement>(null);
+
+  // Fase 17: aparência e idioma da interface (aplicados na hora e salvos na
+  // conta pelo store global).
+  const t = useT();
+  const appearance = useAppearance();
+  const segment = (active: boolean) =>
+    cn(
+      "flex-1 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors border",
+      active
+        ? "bg-emerald-500 text-white border-emerald-500"
+        : "bg-white text-gray-600 border-gray-200 hover:bg-gray-50 dark:bg-gray-900 dark:text-gray-300 dark:border-gray-600 dark:hover:bg-gray-800",
+    );
 
   // --- Fase 10: segurança (2FA + dispositivos conectados) ------------------
   const [sessions, setSessions] = useState<any[]>([]);
@@ -5937,7 +5960,7 @@ const UserProfileModal = ({
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
       <div className="bg-white dark:bg-gray-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl max-h-[92vh] flex flex-col">
         <div className="p-4 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center bg-gray-50 dark:bg-gray-900">
-          <h2 className="font-bold text-gray-800 dark:text-gray-100">Meu Perfil</h2>
+          <h2 className="font-bold text-gray-800 dark:text-gray-100">{t("profile.title")}</h2>
           <button onClick={onClose} className="text-gray-500 hover:text-gray-700">
             <X size={20} />
           </button>
@@ -5956,7 +5979,7 @@ const UserProfileModal = ({
               />
             ) : (
               <div className="w-full h-full flex items-center justify-center text-emerald-500 text-sm">
-                Adicionar capa
+                {t("profile.addCover")}
               </div>
             )}
             <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
@@ -5994,12 +6017,12 @@ const UserProfileModal = ({
                 onChange={(e) => handleFileUpload(e, setAvatar)}
               />
               <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-                Clique para alterar a foto
+                {t("profile.changePhoto")}
               </p>
             </div>
             <div>
               <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
-                Nome de Usuário
+                {t("profile.username")}
               </label>
               <input
                 type="text"
@@ -6010,7 +6033,7 @@ const UserProfileModal = ({
             </div>
             <div>
               <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
-                Recado (Status)
+                {t("profile.bio")}
               </label>
               <input
                 type="text"
@@ -6018,12 +6041,12 @@ const UserProfileModal = ({
                 onChange={(e) => setBio(e.target.value)}
                 maxLength={200}
                 className="w-full border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 dark:bg-gray-900 focus:bg-white dark:focus:bg-gray-900 dark:text-gray-100"
-                placeholder="Disponível"
+                placeholder={t("profile.bioPlaceholder")}
               />
             </div>
             <div>
               <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
-                Data de nascimento
+                {t("profile.dob")}
               </label>
               <input
                 type="date"
@@ -6034,7 +6057,8 @@ const UserProfileModal = ({
             </div>
             <div>
               <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
-                Telefone <span className="font-normal text-gray-400">(opcional)</span>
+                {t("profile.phone")}{" "}
+                <span className="font-normal text-gray-400">{t("common.optional")}</span>
               </label>
               <input
                 type="tel"
@@ -6048,9 +6072,113 @@ const UserProfileModal = ({
               </p>
             </div>
 
+            {/* Aparência e idioma (Fase 17) */}
+            <div className="border-t border-gray-100 dark:border-gray-700 pt-4 space-y-3">
+              <h3 className="text-sm font-bold text-gray-700 dark:text-gray-300">
+                {t("settings.appearance")}
+              </h3>
+              <div className="space-y-1.5">
+                <p className="text-xs text-gray-500 dark:text-gray-400">{t("settings.theme")}</p>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => updateAppearance({ theme: "light" })}
+                    className={segment(appearance.theme === "light")}
+                  >
+                    {t("settings.light")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateAppearance({ theme: "dark" })}
+                    className={segment(appearance.theme === "dark")}
+                  >
+                    {t("settings.dark")}
+                  </button>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-xs text-gray-500 dark:text-gray-400">{t("settings.accent")}</p>
+                <div className="flex gap-2">
+                  {ACCENTS.map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      onClick={() => updateAppearance({ accent: option.id })}
+                      title={t(option.labelKey)}
+                      aria-label={t(option.labelKey)}
+                      className={cn(
+                        "w-8 h-8 rounded-full ring-offset-2 transition-all dark:ring-offset-gray-800",
+                        appearance.accent === option.id
+                          ? "ring-2 ring-gray-400 dark:ring-gray-300"
+                          : "opacity-80 hover:opacity-100",
+                      )}
+                      style={{ backgroundColor: option.hex }}
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-xs text-gray-500 dark:text-gray-400">{t("settings.fontSize")}</p>
+                <div className="flex gap-2">
+                  {(["sm", "md", "lg"] as const).map((size) => (
+                    <button
+                      key={size}
+                      type="button"
+                      onClick={() => updateAppearance({ fontSize: size })}
+                      className={segment(appearance.fontSize === size)}
+                    >
+                      {t(
+                        size === "sm"
+                          ? "settings.fontSmall"
+                          : size === "lg"
+                            ? "settings.fontLarge"
+                            : "settings.fontMedium",
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-xs text-gray-500 dark:text-gray-400">{t("settings.density")}</p>
+                <div className="flex gap-2">
+                  {(["comfortable", "compact"] as const).map((density) => (
+                    <button
+                      key={density}
+                      type="button"
+                      onClick={() => updateAppearance({ density })}
+                      className={segment(appearance.density === density)}
+                    >
+                      {t(
+                        density === "compact"
+                          ? "settings.densityCompact"
+                          : "settings.densityComfortable",
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-xs text-gray-500 dark:text-gray-400">{t("settings.language")}</p>
+                <div className="flex gap-2">
+                  {LANGUAGES.map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      onClick={() => updateAppearance({ language: option.id })}
+                      className={segment(appearance.language === option.id)}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
             {/* Privacidade */}
             <div className="border-t border-gray-100 dark:border-gray-700 pt-4 space-y-3">
-              <h3 className="text-sm font-bold text-gray-700 dark:text-gray-300">Privacidade</h3>
+              <h3 className="text-sm font-bold text-gray-700 dark:text-gray-300">
+                {t("profile.privacy")}
+              </h3>
               <label className="flex items-center justify-between gap-3 cursor-pointer">
                 <span className="text-sm text-gray-600 dark:text-gray-300">
                   Ocultar meu último visto
@@ -6179,7 +6307,7 @@ const UserProfileModal = ({
               required
               autoComplete="current-password"
               className="w-full border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
-              placeholder="Senha atual"
+              placeholder={t("profile.currentPassword")}
             />
             <div className="flex gap-2">
               <input
@@ -6190,7 +6318,7 @@ const UserProfileModal = ({
                 minLength={4}
                 autoComplete="new-password"
                 className="flex-1 min-w-0 border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
-                placeholder="Nova senha"
+                placeholder={t("profile.newPassword")}
               />
               <input
                 type="password"
@@ -6200,7 +6328,7 @@ const UserProfileModal = ({
                 minLength={4}
                 autoComplete="new-password"
                 className="flex-1 min-w-0 border border-gray-200 dark:border-gray-600 rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 bg-gray-50 dark:bg-gray-900 dark:text-gray-100"
-                placeholder="Repita a nova senha"
+                placeholder={t("profile.confirmPassword")}
               />
             </div>
             {pwMessage && (
@@ -6799,17 +6927,8 @@ const isAndroidWeb = () =>
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<any>(null);
-
-  // Tema salvo: aplica a classe .dark no carregamento (tela de login/sidebar),
-  // antes de qualquer chat abrir.
-  useEffect(() => {
-    try {
-      document.documentElement.classList.toggle(
-        "dark",
-        localStorage.getItem("chat_theme") === "dark",
-      );
-    } catch {}
-  }, []);
+  const t = useT();
+  const { language } = useAppearance();
   const [isLogin, setIsLogin] = useState(true);
   const [authUsername, setAuthUsername] = useState("");
   const [authPassword, setAuthPassword] = useState("");
@@ -6820,6 +6939,12 @@ export default function App() {
   const [authCode, setAuthCode] = useState("");
 
   const [chats, setChats] = useState<Chat[]>([]);
+  // Fase 17: presença recebida por WebSocket, indexada por usuário. O cabeçalho,
+  // "Dados do contato" e os membros do grupo leem daqui — antes só a DM da
+  // lista era atualizada e o resto ficava congelado.
+  const [presence, setPresence] = useState<
+    Record<string, { isOnline: boolean; lastSeen: string | null }>
+  >({});
   const chatsRef = useRef<Chat[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -7030,6 +7155,9 @@ export default function App() {
       .then((res) => (res.ok ? res.json() : null))
       .then((me) => {
         if (!me) return;
+        // Fase 17: aplica aparência/idioma salvos na conta (vale entre
+        // navegador e app). Sem preferências salvas, mantém as locais.
+        if (me.preferences) hydrateAppearance(me.preferences);
         setCurrentUser((prev: any) => {
           if (!prev) return prev;
           const merged = { ...prev, ...me };
@@ -7634,6 +7762,7 @@ export default function App() {
           }
         } else if (message.type === "user_status") {
           const { userId, isOnline, lastSeen } = message.payload;
+          setPresence((prev) => ({ ...prev, [userId]: { isOnline: !!isOnline, lastSeen } }));
           // Só DMs: um grupo com o mesmo nome do usuário não pode herdar a
           // presença dele.
           setChats((prev) =>
@@ -8940,7 +9069,7 @@ export default function App() {
 
   if (!currentUser) {
     return (
-      <div className="h-screen w-full flex items-center justify-center bg-gradient-to-br from-emerald-50 to-[#dcf8c6] dark:from-gray-900 dark:to-gray-800 p-4">
+      <div className="h-screen w-full flex items-center justify-center bg-gradient-to-br from-emerald-50 to-[var(--accent-100)] dark:from-gray-900 dark:to-gray-800 p-4">
         <div className="bg-white p-6 sm:p-8 rounded-2xl shadow-2xl w-full max-w-md border border-emerald-100 dark:bg-gray-800 dark:border-gray-700">
           <div className="flex flex-col items-center mb-8">
             <div className="w-20 h-20 bg-emerald-500 rounded-full flex items-center justify-center mb-4 shadow-lg shadow-emerald-200">
@@ -8950,7 +9079,7 @@ export default function App() {
               EaE instant
             </h1>
             <p className="text-gray-500 text-sm mt-2 font-medium dark:text-gray-400">
-              Conecte-se com amigos e IA
+              {t("auth.subtitle")}
             </p>
           </div>
 
@@ -8964,27 +9093,27 @@ export default function App() {
               <>
                 <div>
                   <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
-                    Usuário
+                    {t("auth.username")}
                   </label>
                   <input
                     type="text"
                     value={authUsername}
                     onChange={(e) => setAuthUsername(e.target.value)}
                     className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
-                    placeholder="Digite seu usuário"
+                    placeholder={t("auth.usernamePlaceholder")}
                     required
                   />
                 </div>
                 <div>
                   <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
-                    Senha
+                    {t("auth.password")}
                   </label>
                   <input
                     type="password"
                     value={authPassword}
                     onChange={(e) => setAuthPassword(e.target.value)}
                     className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
-                    placeholder="Digite sua senha"
+                    placeholder={t("auth.passwordPlaceholder")}
                     required
                   />
                 </div>
@@ -8994,7 +9123,7 @@ export default function App() {
             {pending2FA && (
               <div>
                 <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
-                  Código de verificação (2FA)
+                  {t("auth.twoFactor")}
                 </label>
                 <input
                   type="text"
@@ -9014,16 +9143,14 @@ export default function App() {
                   required
                   autoFocus
                 />
-                <p className="text-xs text-gray-400 mt-1">
-                  Digite o código de 6 dígitos do app autenticador — ou um código de recuperação (8
-                  caracteres) se você perdeu o celular.
-                </p>
+                <p className="text-xs text-gray-400 mt-1">{t("auth.twoFactorHint")}</p>
               </div>
             )}
             {!isLogin && (
               <div>
                 <label className="block text-sm font-semibold text-gray-700 mb-1.5 dark:text-gray-300">
-                  Telefone <span className="font-normal text-gray-400">(opcional)</span>
+                  {t("auth.phone")}{" "}
+                  <span className="font-normal text-gray-400">{t("common.optional")}</span>
                 </label>
                 <input
                   type="tel"
@@ -9032,16 +9159,14 @@ export default function App() {
                   className="w-full border border-gray-200 rounded-xl px-4 py-3 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 transition-all bg-gray-50 focus:bg-white dark:border-gray-600 dark:bg-gray-900 dark:focus:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500"
                   placeholder="(11) 99999-0000"
                 />
-                <p className="text-xs text-gray-400 mt-1">
-                  Amigos que salvarem este número nos contatos vão ver você por aqui.
-                </p>
+                <p className="text-xs text-gray-400 mt-1">{t("auth.phoneHint")}</p>
               </div>
             )}
             <button
               type="submit"
               className="w-full bg-emerald-500 text-white py-3 rounded-xl font-bold hover:bg-emerald-600 active:scale-[0.98] transition-all shadow-md shadow-emerald-200"
             >
-              {pending2FA ? "Verificar código" : isLogin ? "Entrar" : "Criar Conta"}
+              {pending2FA ? t("auth.verify") : isLogin ? t("auth.login") : t("auth.register")}
             </button>
             {pending2FA && (
               <button
@@ -9053,7 +9178,7 @@ export default function App() {
                 }}
                 className="w-full text-sm text-gray-500 hover:text-gray-700 transition-colors dark:text-gray-400 dark:hover:text-gray-200"
               >
-                Usar outra conta
+                {t("auth.useAnother")}
               </button>
             )}
           </form>
@@ -9067,7 +9192,7 @@ export default function App() {
               }}
               className="text-emerald-600 text-sm font-semibold hover:text-emerald-700 transition-colors dark:text-emerald-400 dark:hover:text-emerald-300"
             >
-              {isLogin ? "Não tem uma conta? Cadastre-se" : "Já tem uma conta? Entre"}
+              {isLogin ? t("auth.toRegister") : t("auth.toLogin")}
             </button>
           </div>
         </div>
@@ -9084,7 +9209,7 @@ export default function App() {
         className="h-screen w-full flex overflow-hidden bg-[#dadbd3] dark:bg-gray-950"
         style={{ height: "100dvh" }}
       >
-        <div className="hidden md:block absolute top-0 left-0 w-full h-32 bg-[#00a884] z-0"></div>
+        <div className="absolute top-0 left-0 hidden w-full h-32 md:block bg-[var(--accent-600)] z-0"></div>
 
         <div className="relative z-10 w-full h-full md:p-4 flex">
           <div className="w-full h-full bg-white shadow-2xl flex rounded-none md:rounded-sm overflow-hidden relative">
@@ -9154,6 +9279,7 @@ export default function App() {
                 isGeminiChat={activeChatId === "gemini"}
                 isTyping={typingStatus[activeChatId || ""] || false}
                 currentUser={currentUser}
+                presence={presence}
                 onDeleteMessage={handleDeleteMessage}
                 onEditMessage={handleEditMessage}
                 onPinMessage={handlePinMessage}
@@ -9343,7 +9469,7 @@ export default function App() {
                             )}
                             <div className="absolute bottom-1 left-1 right-1 flex items-center justify-between gap-1">
                               <span className="text-xs bg-black/50 px-2 py-0.5 rounded-full truncate">
-                                {isMe ? "Você" : p}
+                                {isMe ? t("chat.you") : p}
                               </span>
                               {!ms.micOn && (
                                 <span className="text-red-400 bg-black/50 p-1 rounded-full shrink-0">
@@ -9635,6 +9761,7 @@ export default function App() {
           onClose={() => setIsGroupInfoOpen(false)}
           chat={activeChat}
           currentUser={currentUser}
+          presence={presence}
           onGroupUpdated={handleGroupUpdated}
           onGroupRemoved={handleGroupRemoved}
         />

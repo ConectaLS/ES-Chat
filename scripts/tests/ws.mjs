@@ -790,6 +790,34 @@ const main = async () => {
     JSON.stringify(f9ev && { t: f9ev.payload.type, c: f9ev.payload.content }),
   );
 
+  /* ---------------- F17: presença respeita a privacidade ---------------- */
+  try {
+    const mark = memberWs.events.length;
+    const upd = await req("/api/user", {
+      method: "PUT",
+      token: tokens[admin],
+      body: { hideOnline: true, hideLastSeen: true },
+    });
+    const pres = await waitFor(memberWs.events.slice(mark), "user_status", 3000);
+    check(
+      "F17: ocultar presença reemite user_status mascarado",
+      upd.status === 200 &&
+        !!pres &&
+        pres.payload.userId === admin &&
+        pres.payload.isOnline === false &&
+        pres.payload.lastSeen === null,
+      JSON.stringify(pres && pres.payload),
+    );
+    // Volta a presença visível para não afetar o restante da suíte.
+    await req("/api/user", {
+      method: "PUT",
+      token: tokens[admin],
+      body: { hideOnline: false, hideLastSeen: false },
+    });
+  } catch (err) {
+    check("F17: presença mascarada", false, err.message);
+  }
+
   // limpa o grupo de mensagens
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[member] });
   await req(`/api/groups/${msgGroupId}/leave`, { method: "POST", token: tokens[admin] });

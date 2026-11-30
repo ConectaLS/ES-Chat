@@ -1518,6 +1518,66 @@ const main = async () => {
     check("F18: saúde operacional", false, err.message);
   }
 
+  /* ---------------- F17: preferências de aparência/idioma ---------------- */
+  try {
+    const lg = await req("/api/login", {
+      method: "POST",
+      body: { username: guest, password: "senha-teste-123" },
+    });
+    const token = lg.data?.token;
+    const emptyPrefs = await req("/api/user/preferences", { token });
+    check(
+      "F17: GET /api/user/preferences responde para o próprio usuário",
+      emptyPrefs.status === 200 && "preferences" in (emptyPrefs.data || {}),
+      JSON.stringify(emptyPrefs.data || emptyPrefs.status),
+    );
+
+    const wanted = {
+      theme: "dark",
+      accent: "blue",
+      fontSize: "lg",
+      density: "compact",
+      language: "en",
+    };
+    const put = await req("/api/user/preferences", { method: "PUT", token, body: wanted });
+    check(
+      "F17: PUT salva e devolve as preferências",
+      put.status === 200 &&
+        put.data?.preferences?.theme === "dark" &&
+        put.data?.preferences?.accent === "blue" &&
+        put.data?.preferences?.language === "en",
+      JSON.stringify(put.data || put.status),
+    );
+
+    const reread = await req("/api/user/preferences", { token });
+    check(
+      "F17: preferências persistem na releitura",
+      reread.data?.preferences?.density === "compact" &&
+        reread.data?.preferences?.fontSize === "lg",
+      JSON.stringify(reread.data || reread.status),
+    );
+
+    const invalid = await req("/api/user/preferences", {
+      method: "PUT",
+      token,
+      body: { theme: "neon", accent: "xyz", language: "it" },
+    });
+    check(
+      "F17: valores fora da whitelist => 400",
+      invalid.status === 400,
+      JSON.stringify(invalid.data || invalid.status),
+    );
+
+    const me = await req("/api/me", { token });
+    check(
+      "F17: /api/me devolve as preferências",
+      me.status === 200 && me.data?.preferences?.accent === "blue",
+      JSON.stringify(me.data?.preferences || me.status),
+    );
+  } catch (err) {
+    check("F17: preferências de aparência", false, err.message);
+  }
+
   console.log(failures === 0 ? "\nTODOS OS TESTES PASSARAM" : `\n${failures} FALHA(S)`);
 
   // Limpa os usuários criados pela suíte: o banco fica só com contas reais.

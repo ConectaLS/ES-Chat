@@ -89,6 +89,21 @@ cd android && JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
 - Notificações: no app usa-se `@capacitor/local-notifications`
   (`src/nativeNotifications.ts`); no navegador, `src/notifications.ts`
 
+### Tema, idioma e presença
+
+- **Aparência** (`Meu Perfil → Aparência e idioma`): tema claro/escuro,
+  4 acentos (esmeralda, azul, violeta, rosa), tamanho de fonte (P/M/G),
+  densidade (confortável/compacta) e idioma (PT/EN/ES).
+- As preferências ficam em `localStorage` e na conta:
+  `GET/PUT /api/user/preferences` (whitelist de chaves/valores; o `/api/me`
+  devolve `preferences`). Ao logar em outro dispositivo, a conta hidrata a UI.
+- O APK antigo continua lendo `chat_theme`; o app novo usa `chat_appearance`.
+- **Presença**: `user_status` agora leva `isOnline` e `lastSeen` sempre
+  explícitos e mascarados por `hide_online`/`hide_last_seen`, entregue apenas a
+  quem compartilha contato ou conversa. Mudar a privacidade reemite o evento.
+- “Visto por último” é relativo: Hoje/Ontem, data curta no mesmo ano e data
+  completa antes disso, no fuso de São Paulo e no idioma da interface.
+
 ## Recursos
 
 - Mensagens com texto, foto, vídeo, áudio e localização
